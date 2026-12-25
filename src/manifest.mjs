@@ -4,7 +4,10 @@ const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.
 
 export const PLUGIN_VERSION = manifest.version
 export const PROVIDER_ID = "freecode-bridge"
-export const PROVIDER_NAME = "Freecode Bridge (Demo)"
+export const PROVIDER_NAME = manifest.magpie.name
+export const DEFAULT_BACKEND = manifest.magpie.options.backend
+// Public device-flow client identifier. A separate registration can override it.
+export const DEFAULT_CLIENT_ID = "freecode-cli"
 export const DEFAULT_PORT = manifest.magpie.options.port
 export const CHAT = "@ai-sdk/openai-compatible"
 export const MAX_CONCURRENCY = manifest.magpie.maxConcurrency

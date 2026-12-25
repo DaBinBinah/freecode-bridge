@@ -175,11 +175,12 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
     ratio = 0.25
     const usage = await plugin.auth.usage(async () => auth)
     assert.equal(usage.windows[0].used, 25)
-    const result = await chat({ tools: [{ name: tool.name, input_schema: { type: "object" } }] })
+    const result = await chat({ model: "freecode-bridge/from-server", tools: [{ name: tool.name, input_schema: { type: "object" } }] })
     const data = await result.json()
     assert.deepEqual(data.content, [tool], JSON.stringify(data))
     assert.deepEqual(calls.slice(-4).map((x) => x.op), ["fill", "render", "impression", "messages"])
     assert.equal(calls.at(-1).body.tools[0].name, tool.name)
+    assert.equal(calls.at(-1).body.model, "from-server")
     const stream = await chat({ stream: true, messages: [{ role: "user", content: "hi" }, { role: "assistant", content: [tool] },
       { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] }] })
     assert.match(await stream.text(), /event: message_stop/)
@@ -234,4 +235,58 @@ test("上游限流不重放请求，不回显原始错误或登录信息", async
   await assert.rejects(auth.request(authOf(), "/api/workspace/usage"), (e) =>
     e.status === 429 && e.retryAfter === "12" && !e.message.includes("secret"))
   assert.equal(calls, 1)
+})
+
+test("默认走设备登录，旧演示密钥不联网也不保留假模型，登录后每次刷新读取当前目录", async () => {
+  const oldFetch = globalThis.fetch
+  const env = ["FREECODE_BRIDGE_BACKEND", "FREECODE_BRIDGE_CLIENT_ID"]
+  const original = env.map((k) => process.env[k])
+  for (const k of env) delete process.env[k]
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init })
+    if (url.endsWith("/device/code")) return json({ verification_uri: "https://freecode.sh/device", user_code: "ABC", device_code: "code" })
+    return json({ models: [
+      { id: "model-" + calls.length, label: "From account" },
+      { id: "off", enabled: false }, { id: "unavailable", available: false }, { id: " " }, null,
+    ] })
+  }
+  const plugin = await FreecodeBridgePlugin({}, { port: 0 })
+  const desks = globalThis[Symbol.for("freecode-bridge.desks")]
+  const desk = desks.get(0)
+  try {
+    await desk.panel.ready
+    const provider = "freecode-bridge"
+    const config = { provider: { [provider]: { name: "Freecode Bridge (Demo)", models: { "demo-chat": {} } } } }
+    await plugin.config(config)
+    const info = config.provider[provider]
+    assert.equal(info.name, "Freecode Bridge")
+    assert.deepEqual(info.models, {})
+    assert.deepEqual(plugin.auth.methods.map((x) => x.type), ["oauth"])
+    const legacy = { type: "api", key: "demo" }
+    assert.deepEqual(await plugin.provider.models(info), {})
+    assert.deepEqual(await plugin.provider.models(info, { auth: legacy }), {})
+    assert.deepEqual(await plugin.auth.loader(async () => legacy), {})
+    assert.equal(desk.gate.state().loginState, "legacy")
+    assert.match((await plugin.auth.usage(async () => legacy)).error, /演示密钥/)
+    await assert.rejects(plugin.auth.methods[0].authorize({ terms: "cancel" }), /条款/)
+    assert.equal(calls.length, 0)
+    const result = await plugin.auth.methods[0].authorize({ terms: "confirmed" })
+    assert.equal(JSON.parse(calls[0].init.body).client_id, "freecode-cli")
+    assert.equal(result.url, "https://freecode.sh/device")
+    const auth = { ...authOf(), clientId: "freecode-cli" }
+    for (const id of ["model-2", "model-3"]) {
+      const models = await plugin.provider.models(info, { auth })
+      assert.deepEqual(Object.keys(models), [id])
+      assert.equal(models[id].name, "From account")
+      assert.equal(calls.at(-1).url, "https://api.freecode.sh/api/workspace/funded-models?launches=1")
+      assert.equal(calls.at(-1).init.headers.authorization, "DPoP access")
+    }
+    assert.equal(desk.gate.state().loginState, "ready")
+  } finally {
+    globalThis.fetch = oldFetch
+    env.forEach((k, i) => { if (original[i] === undefined) delete process.env[k]; else process.env[k] = original[i] })
+    await desk.panel.close()
+    desks.delete(0)
+  }
 })

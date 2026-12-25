@@ -78,6 +78,8 @@
   const words = {
     zh: {
       note: "演示版：本机模拟后端，虚构的赞助商，不连接 freecode。",
+      login: "请在供应商中选择浏览器登录，授权后重新获取模型。",
+      legacy: "当前是旧版演示密钥。请在供应商中移除演示登录，然后用浏览器登录 freecode。",
       live: "使用你自己的 freecode 账号。赞助匹配可能使用部分请求文本。",
       terms: "服务条款", privacy: "隐私政策", choices: "管理数据授权", ad: "赞助", visit: "了解更多",
       idle: "面板已就绪，发送请求后加载赞助卡片", focus: "请让 Magpie 窗口和本面板保持在前台",
@@ -89,6 +91,8 @@
     },
     en: {
       note: "Demo: local mock backend, fictional sponsors, not connected to freecode.",
+      login: "Sign in through the provider in your browser, then refresh models.",
+      legacy: "Remove the old demo key from the provider and sign in to freecode in your browser.",
       live: "Use your own freecode account. Sponsor matching may use part of your prompt.",
       terms: "Terms", privacy: "Privacy", choices: "Data preferences", ad: "Sponsored", visit: "Learn more",
       idle: "Ready. Send a request to load a sponsor card.", focus: "Keep Magpie and this panel in the foreground.",
@@ -213,7 +217,8 @@
       for (const url of s.trackers || []) {
         fetch(url, { credentials: "omit", mode: "no-cors", redirect: "error", keepalive: true, referrerPolicy: "no-referrer" }).catch(() => {})
       }
-      show(mediaError ? "media" : s.open ? "open" : s.reason, s.open && !mediaError)
+      const loginHint = live && !s.card && s.loginState !== "ready" && ["idle", "focus"].includes(s.reason) && s.loginState
+      show(mediaError ? "media" : s.open ? "open" : loginHint || s.reason, s.open && !mediaError)
       for (const k of ["impressions", "admitted", "held"]) $(k).textContent = s.stats[k]
     } catch {
       show("lost", false)

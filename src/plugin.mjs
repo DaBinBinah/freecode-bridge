@@ -2,7 +2,7 @@ import { createBackend } from "./backend/index.mjs"
 import { ServiceError } from "./auth.mjs"
 import { collect, jsonError } from "./chat.mjs"
 import { createGate, createLiveGate, REASONS } from "./gate.mjs"
-import { BASE_URL, CHAT, DEFAULT_PORT, MAX_CONCURRENCY, PROVIDER_ICON, PROVIDER_ID, PROVIDER_NAME } from "./manifest.mjs"
+import { BASE_URL, CHAT, DEFAULT_BACKEND, DEFAULT_CLIENT_ID, DEFAULT_PORT, MAX_CONCURRENCY, PROVIDER_ICON, PROVIDER_ID, PROVIDER_NAME } from "./manifest.mjs"
 import { createPanelServer } from "./panel-server.mjs"
 
 // 宿主可能多次调用插件函数：同一进程、同一端口只开一份面板和闸门。
@@ -49,9 +49,9 @@ function hasMedia(content) {
 
 export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
   const port = Number.isInteger(options?.port) && options.port >= 0 && options.port < 65536 ? options.port : DEFAULT_PORT
-  const kind = options.backend ?? process.env.FREECODE_BRIDGE_BACKEND ?? "mock"
+  const kind = options.backend ?? process.env.FREECODE_BRIDGE_BACKEND ?? DEFAULT_BACKEND
   const live = kind === "freecode"
-  const clientId = live ? (options.clientId || process.env.FREECODE_BRIDGE_CLIENT_ID || "").trim() : ""
+  const clientId = live ? (options.clientId?.trim() || process.env.FREECODE_BRIDGE_CLIENT_ID?.trim() || DEFAULT_CLIENT_ID) : ""
   const backend = createBackend(kind, { client, clientId })
   const desk = openDesk(port, backend, clientId)
   const { gate, panel } = desk
@@ -61,11 +61,18 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
       throw new ServiceError("侧栏已绑定另一个账号，禁止自动切换。请只保留一个账号并重启插件。", 403, "permission_error")
     desk.owner = account.accountId
   }
+  function signedIn(auth) {
+    const ok = backend.auth.valid(auth)
+    gate.setLoginState(ok ? "ready" : auth?.type === "api" ? "legacy" : "login")
+    return ok
+  }
   const liveHooks = live && {
     ...backend.auth.hooks,
     async usage(getAuth) {
       try {
-        const account = await backend.auth.fresh(await getAuth())
+        const stored = await getAuth()
+        signedIn(stored)
+        const account = await backend.auth.fresh(stored)
         bind(account)
         const card = await backend.usage(account)
         gate.setUsage(card)
@@ -86,7 +93,7 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
       ...liveHooks,
       async loader(getAuth) {
         const initial = await getAuth()
-        if (!initial || (live && !backend.auth.valid(initial)) || (!live && initial.type !== "api")) return {}
+        if (live ? !signedIn(initial) : initial?.type !== "api") return {}
         return {
           baseURL: BASE_URL,
           apiKey: live ? "local" : "demo",
@@ -103,6 +110,7 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
             const signal = init.signal ?? (input instanceof Request ? input.signal : undefined)
             if (!body?.model || typeof body.model !== "string" || !Array.isArray(body.messages) || body.messages.some((m) => !m?.role)) return jsonError(400, "需要提供模型和消息列表")
             signal?.throwIfAborted()
+            if (body.model.startsWith(PROVIDER_ID + "/")) body.model = body.model.slice(PROVIDER_ID.length + 1)
             if (live) {
               if (panel.problem() && !panel.address()) return jsonError(503, panel.problem(), "sponsor_card_required")
               if (hasMedia(body.system) || body.messages.some((m) => hasMedia(m?.content))) return jsonError(400, "尚未确认此模型支持图片或文件，请使用文本")
@@ -150,7 +158,7 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
     async config(config) {
       config.provider ??= {}
       const was = config.provider[PROVIDER_ID] ?? {}
-      config.provider[PROVIDER_ID] = { ...was, name: live ? "Freecode Bridge" : PROVIDER_NAME,
+      config.provider[PROVIDER_ID] = { ...was, name: live ? PROVIDER_NAME : PROVIDER_NAME + " (Demo)",
         npm: live ? ANTHROPIC : CHAT, api: BASE_URL, models: live ? {} : { ...modelMap(backend.models()), ...was.models } }
     },
 
@@ -158,7 +166,7 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
       id: PROVIDER_ID,
       async models(provider, { auth, signal } = {}) {
         if (!live) return modelMap(backend.models(), false, provider?.models)
-        if (!backend.auth.valid(auth)) return {}
+        if (!signedIn(auth)) return {}
         const account = await backend.auth.fresh(auth)
         return modelMap(await backend.models(account, signal), true, provider?.models)
       },

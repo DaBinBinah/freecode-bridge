@@ -54,15 +54,16 @@ export function createFreecodeBackend(options) {
   async function catalog(account, signal) {
     const data = await request(account, WORKSPACE + "/funded-models?launches=1", { signal })
     if (!Array.isArray(data?.models)) throw new ServiceError("freecode 模型列表格式无效")
-    return data
+    // 模型列表和发送请求必须使用相同的可用性判断。
+    return { ...data, models: data.models.filter((m) => text(m?.id) && m.enabled !== false && m.available !== false) }
   }
   const usage = async (a, models, signal) => buildUsage(await request(a, WORKSPACE + "/usage?view=today", { signal }), models)
   return {
     kind: "freecode", auth,
     async models(account, signal) {
       const data = await catalog(account, signal)
-      return data.models.filter((m) => text(m?.id)).map((m) => ({
-        id: m.id, name: text(m.label) || m.id, tools: m.tool_call !== false,
+      return data.models.map((m) => ({
+        id: m.id, name: text(m.label) || text(m.name) || m.id, tools: m.tool_call !== false,
         context: m.contextWindow ?? m.limit?.context, output: m.maxOutputTokens ?? m.limit?.output,
       }))
     },

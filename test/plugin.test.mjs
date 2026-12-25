@@ -207,10 +207,11 @@ test("面板服务：只认本机地址、自己的来源和令牌", async () =>
   }
 })
 
-test("后端切换必须明确，未配置客户端 ID 不会发起登录", async () => {
-  assert.equal(createBackend().kind, "mock")
+test("默认使用真实后端，演示和空客户端配置不会意外联网", async () => {
+  assert.equal(createBackend().kind, "freecode")
+  assert.equal(createBackend("mock").kind, "mock")
   assert.throws(() => createBackend("unknown"), /不支持/)
-  const live = createBackend("freecode", { fetchImpl: () => assert.fail("不应联网") })
+  const live = createBackend("freecode", { clientId: "", fetchImpl: () => assert.fail("不应联网") })
   await assert.rejects(live.auth.hooks.methods[0].authorize({ terms: "confirmed" }), /clientId/)
 })
 

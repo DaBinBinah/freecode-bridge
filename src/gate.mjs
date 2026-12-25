@@ -83,6 +83,7 @@ export function createGate({ placements, onImpression = () => {}, rules = {}, no
 export function createLiveGate({ configured, now = Date.now } = {}) {
   const stats = { impressions: 0, admitted: 0, held: 0 }
   const reported = new Map()
+  let loginState = "login"
   const heartbeatMs = 250
   const staleMs = 850
   let panel, current, busy = false, usage, serial = 0
@@ -191,10 +192,14 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
   }
   return {
     beat, blocked, run,
+    setLoginState(value) {
+      loginState = value
+      if (value !== "ready") usage = undefined
+    },
     setUsage(value) { usage = value },
     state() {
       const item = current?.expiresAt > now() ? current : null
-      return { demo: false, heartbeatMs, reason: blocked(), open: !blocked(), stats: { ...stats }, usage,
+      return { demo: false, heartbeatMs, loginState, reason: blocked(), open: !blocked(), stats: { ...stats }, usage,
         card: item ? { ...item.card, rendered: !!item.rendered, counted: !!item.confirmed } : null }
     },
   }

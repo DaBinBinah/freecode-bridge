@@ -1,6 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
-import { PLUGIN_VERSION, PROVIDER_ID } from "./manifest.mjs"
+import { DEFAULT_CLIENT_ID, PLUGIN_VERSION, PROVIDER_ID } from "./manifest.mjs"
 
 const AUTH = "https://auth.freecode.sh"
 const API = "https://api.freecode.sh"
@@ -50,7 +50,7 @@ async function failure(res) {
   return new ServiceError(`freecode 拒绝了请求（HTTP ${res.status}）`, res.status)
 }
 
-export function createAuth({ clientId, client, fetchImpl = globalThis.fetch, sleep = delay }) {
+export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = globalThis.fetch, sleep = delay }) {
   const nonces = new Map()
   const renewals = new Map()
   const pendingSaves = new Map()
@@ -167,7 +167,7 @@ export function createAuth({ clientId, client, fetchImpl = globalThis.fetch, sle
   }
 
   async function fresh(a) {
-    if (!valid(a)) throw new ServiceError("请先登录 freecode 并确认条款和数据选项", 401, "authentication_error")
+    if (!valid(a)) throw new ServiceError(a?.type === "api" ? "旧版演示密钥不能读取 freecode 模型。请移除演示登录并使用浏览器重新登录。" : "请先登录 freecode 并确认条款和数据选项", 401, "authentication_error")
     if (a.expires > Date.now() + LEAD) return a
     const renewAndSave = async (stored) => {
       if (stored && (stored.accountId !== a.accountId || stored.installation !== a.installation))
@@ -199,7 +199,7 @@ export function createAuth({ clientId, client, fetchImpl = globalThis.fetch, sle
     single: true, rotating: true, refresh, refreshLead: LEAD,
     methods: [{ type: "oauth", label: "使用 freecode 浏览器登录", authorize, prompts: [{
       type: "select", key: "terms",
-      message: `阅读 https://freecode.sh/terms 和 https://freecode.sh/privacy 。请在 ${PRIVACY} 自行选择数据许可及广告分享。赞助匹配可能使用当前请求的部分文本。`,
+      message: `非官方插件，使用 ${clientId} 进行设备授权。请阅读 https://freecode.sh/terms 和 https://freecode.sh/privacy 。请在 ${PRIVACY} 自行选择数据许可及广告分享。赞助匹配可能使用当前请求的部分文本。`,
       options: [{ label: "暂不授权，取消登录", value: "cancel" }, { label: "已接受条款并在官网选择数据选项，继续登录", value: "confirmed" }],
     }] }],
   } }

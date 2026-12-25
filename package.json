@@ -1,8 +1,8 @@
 {
   "name": "freecode-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "DaBin (https://github.com/DaBinBinah)",
-  "description": "Unofficial freecode provider for Magpie and OpenCode with visible sponsor cards, usage tracking and a local demo.",
+  "description": "Unofficial freecode provider for Magpie and OpenCode with browser sign-in, live account models, usage and visible sponsor cards.",
   "type": "module",
   "main": "./index.mjs",
   "exports": {
@@ -30,8 +30,8 @@
   "magpie": {
     "name": "Freecode Bridge",
     "summary": {
-      "zh": "非官方 freecode 供应商插件，账号风险自负。默认离线演示。真实模式需要 OAuth 客户端 ID，尚未通过生产账号验证。赞助卡片可见并确认展示后才放行对话。",
-      "en": "Unofficial freecode provider. Use at your own account risk. Defaults to a local demo. Live mode requires an OAuth client ID and a confirmed sponsor impression. Not verified with a production account."
+      "zh": "非官方插件，账号风险自负。浏览器登录 freecode 后读取账号模型和额度。赞助卡片可见并确认展示后才发送对话。默认使用 freecode-cli 设备授权，生产对话尚未验证。",
+      "en": "Unofficial. Use at your own account risk. Browser sign-in via freecode-cli, live account models and usage. Chat requires a visible, confirmed sponsor card. Production chat is unverified."
     },
     "page": {
       "title": "Freecode Bridge",
@@ -49,7 +49,7 @@
     },
     "options": {
       "port": 14337,
-      "backend": "mock",
+      "backend": "freecode",
       "clientId": ""
     },
     "maxConcurrency": 2,
