@@ -1,0 +1,237 @@
+import assert from "node:assert/strict"
+import { createPublicKey, generateKeyPairSync, verify } from "node:crypto"
+import { test } from "node:test"
+import { authOfValue, credentialOf } from "../opencode2.mjs"
+import { createAuth } from "../src/auth.mjs"
+import { createBackend } from "../src/backend/index.mjs"
+import { createLiveGate } from "../src/gate.mjs"
+import { buildUsage } from "../src/usage.mjs"
+import { FreecodeBridgePlugin } from "../opencode.mjs"
+
+const json = (data, status = 200, headers) => Response.json(data, { status, headers })
+const authOf = () => ({
+  type: "oauth", clientId: "test", installation: "install", accountId: "own", confirmed: true,
+  dpopKey: generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ format: "jwk" }),
+  refresh: "refresh", access: "access", expires: Date.now() + 3600000,
+})
+const tick = () => new Promise((r) => setTimeout(r, 0))
+const meter = (usedRatio) => ({ usage: { today: { usedRatio, resetsAt: "2030-01-02T03:04:05Z" } } })
+const loadProof = (init) => {
+  const [head, body, signature] = init.headers.dpop.split(".")
+  const decode = (part) => JSON.parse(Buffer.from(part, "base64url").toString())
+  const { jwk } = decode(head)
+  assert.equal(jwk.d, undefined)
+  const key = createPublicKey({ key: jwk, format: "jwk" })
+  assert.ok(verify("sha256", Buffer.from(head + "." + body), { key, dsaEncoding: "ieee-p1363" }, Buffer.from(signature, "base64url")))
+  return decode(body)
+}
+
+test("设备登录须主动确认，DPoP nonce、轮询退避、令牌轮换和本机保存", async () => {
+  const seen = [], waits = [], saved = []
+  const replies = [
+    json({ error: "use_dpop_nonce" }, 400, { "dpop-nonce": "n" }),
+    json({ verification_uri_complete: "https://auth.freecode.sh/device?user_code=123", device_code: "device", user_code: "123", interval: 2 }),
+    json({ error: "authorization_pending" }, 400), json({ error: "slow_down" }, 400),
+    json({ access_token: "a", refresh_token: "r", expires_in: 10 }),
+    json({ user: { id: "u" } }), json({ access_token: "next", refresh_token: "new", expires_in: 3600 }),
+  ]
+  const auth = createAuth({
+    clientId: "test", sleep: async (ms) => waits.push(ms), client: { auth: { set: async (arg) => saved.push(arg) } },
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init, proof: loadProof(init) })
+      await tick()
+      return replies.shift()
+    },
+  })
+  const method = auth.hooks.methods[0]
+  await assert.rejects(method.authorize({ terms: "cancel" }), /条款/)
+  assert.equal(seen.length, 0)
+  const flow = await method.authorize({ terms: "confirmed" })
+  assert.match(flow.url, /user_code=123/)
+  const login = await flow.callback()
+  assert.equal(login.type, "success", login.error)
+  assert.equal(login.accountId, "u")
+  assert.deepEqual(waits, [2000, 2000, 7000])
+  assert.equal(seen[1].proof.nonce, "n")
+  assert.equal(seen[5].init.headers.authorization, "DPoP a")
+  assert.ok(seen[5].proof.ath)
+  const a = authOfValue(credentialOf("device", login))
+  assert.equal(a.type, "oauth")
+  assert.equal(a.dpopKey.d, login.dpopKey.d)
+  const [next, patch] = await Promise.all([auth.fresh(a), auth.hooks.refresh(a)])
+  assert.equal(seen.length, 7)
+  assert.equal(next.refresh, "new")
+  assert.equal(patch.access, "next")
+  assert.deepEqual(saved[0].body, next)
+  assert.equal(seen[6].init.headers.authorization, undefined)
+  assert.equal(seen[6].init.redirect, "error")
+  assert.ok(seen.every(({ init }) => !JSON.stringify(init).includes(login.dpopKey.d)))
+})
+
+test("拒绝站外授权链接、过期授权和不完整的额度", async () => {
+  const auth = createAuth({ clientId: "test", fetchImpl: async () => json({ device_code: "d", user_code: "u", verification_uri: "https://example.com" }) })
+  await assert.rejects(auth.hooks.methods[0].authorize({ terms: "confirmed" }), /无效/)
+  const expired = createAuth({ clientId: "test", fetchImpl: async () => json({ error: "invalid_grant" }, 400) })
+  await assert.rejects(expired.hooks.refresh(authOf()), (e) => e.signIn === "expired")
+  for (const value of [null, -1, 2, "0"]) assert.throws(() => buildUsage(meter(value)), /额度/)
+  const result = buildUsage(meter(0.25), { promotion: { model: "promo", usedRatio: 1 } })
+  assert.equal(result.card.windows[0].display, "剩余 75%")
+  assert.equal(result.card.windows[0].resetsAt, "2030-01-02T03:04:05.000Z")
+  assert.throws(() => result.check("promo"), /用完/)
+  result.check("other")
+})
+
+const pulse = (gate, patch) => gate.beat({ viewer: "a", width: 320, height: 640, active: true,
+  visible: true, cardId: gate.state().card?.id, ...patch })
+
+test("普通卡片必须连续可见，展示回执确认之前不放行，失焦立即拦下", async () => {
+  let t = Date.now()
+  const events = []
+  const gate = createLiveGate({ configured: true, now: () => t })
+  pulse(gate)
+  let confirm
+  const load = async () => ({
+    receipt: { impressionToken: "sensitive" }, card: { title: "example" }, expiresAt: t + 9000,
+    async report(event) {
+      events.push(event)
+      if (event === "impression") await new Promise((r) => { confirm = r })
+    },
+  })
+  const run = () => gate.run({ prepare: async () => {}, load, send: () => assert.fail("不应发送对话") })
+  const pending = run()
+  await tick()
+  assert.doesNotMatch(JSON.stringify(gate.state()), /sensitive/)
+  pulse(gate)
+  await tick()
+  const step = (ms, patch) => { t += ms; pulse(gate, patch) }
+  step(600)
+  step(10, { visible: false })
+  step(10)
+  step(600)
+  assert.deepEqual(events, ["render"])
+  step(400)
+  step(100, { viewer: "other" })
+  assert.deepEqual(events, ["render", "impression"])
+  assert.equal(gate.blocked(), "settling")
+  step(50, { active: false })
+  confirm()
+  await assert.rejects(pending, /前台/)
+  pulse(gate)
+  await assert.rejects(run(), /重复/)
+})
+
+test("真实后端替身联调：账号隔离、模型、额度、赞助、流式和非流式工具调用", async () => {
+  const real = globalThis.fetch
+  const calls = []
+  let ratio = 0.2, fail = false, token = 0
+  const tool = { type: "tool_use", id: "t", name: "temperature", input: { city: "Beijing" } }
+  globalThis.fetch = async (url, init) => {
+    const op = new URL(url).pathname.split("/").at(-1)
+    const body = init.body && JSON.parse(init.body)
+    const proof = loadProof(init)
+    calls.push({ op, body, init, proof, url })
+    if (op === "funded-models") return json({ models: [{ id: "from-server", label: "Live" }] })
+    if (op === "usage") return json(meter(ratio))
+    if (op === "fill") return json({ cards: [{
+      id: "card", title: "sponsor-title", body: "copy", placement: "working", stage: "working_initial",
+      impressionToken: "secret-" + ++token, expiresAt: new Date(Date.now() + 30000).toISOString(),
+    }] })
+    if (op === "render") return new Response(null, { status: 204 })
+    if (op === "impression") return fail ? json({ ok: false }) : json({ ok: true })
+    if (op === "messages") return body.stream
+      ? new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', { headers: { "content-type": "text/event-stream" } })
+      : json({ type: "message", content: [tool], stop_reason: "tool_use" })
+    throw Error(op)
+  }
+  const plugin = await FreecodeBridgePlugin({}, { backend: "freecode", clientId: "test", port: 0 })
+  const desks = globalThis[Symbol.for("freecode-bridge.desks")]
+  const desk = desks.get(0)
+  let timer
+  try {
+    await desk.panel.ready
+    const auth = authOf()
+    const config = {}
+    await plugin.config(config)
+    const provider = config.provider["freecode-bridge"]
+    assert.equal(provider.npm, "@ai-sdk/anthropic")
+    assert.deepEqual(provider.models, {})
+    assert.deepEqual(Object.keys(await plugin.provider.models(provider, { auth })), ["from-server"])
+    const { fetch } = await plugin.auth.loader(async () => auth)
+    const chat = (patch, send = fetch) => send("http://127.0.0.1:14337/v1/messages", { method: "POST", headers: { "x-api-key": "magpie-secret" },
+      body: JSON.stringify({ model: "from-server", messages: [{ role: "user", content: "hi" }], max_tokens: 128, ...patch }) })
+    assert.equal((await chat()).status, 403)
+    assert.equal(calls.length, 1)
+    const beat = () => pulse(desk.gate)
+    beat()
+    timer = setInterval(beat, 100)
+    assert.equal((await chat({ model: "unknown" })).status, 404)
+    assert.equal((await chat({ messages: [{ role: "user", content: [{ type: "image" }] }] })).status, 400)
+    ratio = 1
+    const quota = await chat()
+    assert.equal(quota.status, 429)
+    assert.equal(quota.headers.get("X-Magpie-No-Retry"), "true")
+    assert.match(await quota.text(), /2030-01-02/)
+    assert.equal(token, 0)
+    ratio = 0.25
+    const usage = await plugin.auth.usage(async () => auth)
+    assert.equal(usage.windows[0].used, 25)
+    const result = await chat({ tools: [{ name: tool.name, input_schema: { type: "object" } }] })
+    const data = await result.json()
+    assert.deepEqual(data.content, [tool], JSON.stringify(data))
+    assert.deepEqual(calls.slice(-4).map((x) => x.op), ["fill", "render", "impression", "messages"])
+    assert.equal(calls.at(-1).body.tools[0].name, tool.name)
+    const stream = await chat({ stream: true, messages: [{ role: "user", content: "hi" }, { role: "assistant", content: [tool] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] }] })
+    assert.match(await stream.text(), /event: message_stop/)
+    fail = true
+    assert.equal((await chat()).status, 403)
+    assert.equal(desk.gate.state().stats.impressions, 2)
+    const other = await plugin.auth.loader(async () => ({ ...auth, accountId: "other" }))
+    assert.equal((await chat({}, other.fetch)).status, 403)
+    assert.equal(calls.filter((x) => x.op === "messages").length, 2)
+    for (const c of calls) {
+      assert.equal(new URL(c.url).origin, "https://api.freecode.sh")
+      assert.equal(c.init.headers.authorization, "DPoP access")
+      assert.equal(c.proof.htu.includes("?"), false)
+      assert.doesNotMatch(JSON.stringify(c.init.headers), /magpie-secret/)
+      if (c.op === "messages") assert.doesNotMatch(JSON.stringify(c.body), /sponsor-title|secret-/)
+    }
+  } finally {
+    clearInterval(timer)
+    globalThis.fetch = real
+    await desk.panel.close()
+    desks.delete(0)
+  }
+})
+
+test("赞助卡片拒绝未支持的 SDK、过期凭据、危险链接和空返回", async () => {
+  const account = authOf()
+  const body = { messages: [{ role: "user", content: "token=private" }] }
+  const card = { id: "c", title: "title", impressionToken: "t", expiresAt: new Date(Date.now() + 20000).toISOString(),
+    placement: "working", stage: "working_initial" }
+  const replies = [
+    { sdk: { provider: "example" }, cards: [card] },
+    { cards: [{ ...card, expiresAt: "2020-01-01T00:00:00Z" }] },
+    { cards: [{ ...card, action: { type: "open_url", url: "javascript:alert(1)" } }] },
+    { cards: [] },
+  ]
+  const requests = []
+  const backend = createBackend("freecode", { clientId: "test", fetchImpl: async (url, init) => {
+    requests.push({ url, data: JSON.parse(init.body) })
+    return json(replies.shift())
+  } })
+  for (const reason of [/专用组件/, /有效/, /链接/, /有效/]) await assert.rejects(backend.placement(account, body, {}), reason)
+  assert.equal(requests.length, 4)
+  assert.ok(requests.every((r) => r.url.endsWith("/fill") && !r.data.context.currentRequest.includes("private")))
+})
+
+test("上游限流不重放请求，不回显原始错误或登录信息", async () => {
+  let calls = 0
+  const auth = createAuth({ clientId: "test", fetchImpl: async () => {
+    calls++
+    return json({ error: "secret" }, 429, { "retry-after": "12" })
+  } })
+  await assert.rejects(auth.request(authOf(), "/api/workspace/usage"), (e) =>
+    e.status === 429 && e.retryAfter === "12" && !e.message.includes("secret"))
+  assert.equal(calls, 1)
+})

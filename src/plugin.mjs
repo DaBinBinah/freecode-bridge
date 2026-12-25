@@ -1,0 +1,167 @@
+import { createBackend } from "./backend/index.mjs"
+import { ServiceError } from "./auth.mjs"
+import { collect, jsonError } from "./chat.mjs"
+import { createGate, createLiveGate, REASONS } from "./gate.mjs"
+import { BASE_URL, CHAT, DEFAULT_PORT, MAX_CONCURRENCY, PROVIDER_ICON, PROVIDER_ID, PROVIDER_NAME } from "./manifest.mjs"
+import { createPanelServer } from "./panel-server.mjs"
+
+// 宿主可能多次调用插件函数：同一进程、同一端口只开一份面板和闸门。
+const DESKS = Symbol.for("freecode-bridge.desks")
+
+function openDesk(port, backend, clientId) {
+  const desks = (globalThis[DESKS] ??= new Map())
+  if (!desks.has(port)) {
+    const gate = backend.kind === "freecode" ? createLiveGate({ configured: !!clientId }) : createGate({ placements: backend.placements(), onImpression: backend.impression })
+    const panel = createPanelServer({ gate, port, onError: (e) => console.error(`freecode-bridge: ${e.message}`) })
+    desks.set(port, { kind: backend.kind, gate, panel, clientId })
+  }
+  const desk = desks.get(port)
+  if (desk.kind !== backend.kind || desk.clientId !== clientId) throw new Error("面板配置已改变，请重新启动 Magpie 插件宿主")
+  return desk
+}
+
+async function readBody(input, init) {
+  const body = init.body ?? (input instanceof Request ? await input.clone().text() : "")
+  return typeof body === "string" ? body : new Response(body).text()
+}
+
+const ANTHROPIC = "@ai-sdk/anthropic"
+
+function modelMap(list, live, previous = {}) {
+  return Object.fromEntries(list.map((m) => {
+    const input = { text: true, image: false, audio: false, video: false, pdf: false }
+    const model = { ...previous[m.id], id: m.id, name: m.name, attachment: false, reasoning: false, temperature: true,
+      tool_call: m.tools !== false, limit: { context: m.context || 0, output: m.output || 0 } }
+    if (live) Object.assign(model, {
+      providerID: PROVIDER_ID, status: "active", api: { id: m.id, url: BASE_URL, npm: ANTHROPIC },
+      capabilities: { temperature: true, toolcall: model.tool_call, attachment: false, reasoning: false, input, output: { ...input }, interleaved: false },
+      cost: { input: 0, output: 0, cache: { read: 0, write: 0 } }, options: {}, headers: {}, variants: {},
+    })
+    return [m.id, model]
+  }))
+}
+
+const presentError = (e) => e instanceof ServiceError || e?.type === "sponsor_card_required" ? e.message : "freecode 请求失败，请检查登录和网络"
+function hasMedia(content) {
+  return Array.isArray(content) && content.some((part) =>
+    ["image", "image_url", "input_image", "document", "audio", "video"].includes(part?.type) || hasMedia(part?.content))
+}
+
+export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
+  const port = Number.isInteger(options?.port) && options.port >= 0 && options.port < 65536 ? options.port : DEFAULT_PORT
+  const kind = options.backend ?? process.env.FREECODE_BRIDGE_BACKEND ?? "mock"
+  const live = kind === "freecode"
+  const clientId = live ? (options.clientId || process.env.FREECODE_BRIDGE_CLIENT_ID || "").trim() : ""
+  const backend = createBackend(kind, { client, clientId })
+  const desk = openDesk(port, backend, clientId)
+  const { gate, panel } = desk
+  // Magpie 可能把另一个账号作为重试目标。只有同一个账号可使用当前侧栏。
+  function bind(account) {
+    if (desk.owner && desk.owner !== account.accountId)
+      throw new ServiceError("侧栏已绑定另一个账号，禁止自动切换。请只保留一个账号并重启插件。", 403, "permission_error")
+    desk.owner = account.accountId
+  }
+  const liveHooks = live && {
+    ...backend.auth.hooks,
+    async usage(getAuth) {
+      try {
+        const account = await backend.auth.fresh(await getAuth())
+        bind(account)
+        const card = await backend.usage(account)
+        gate.setUsage(card)
+        return card
+      } catch (e) {
+        return { error: presentError(e), signIn: e.signIn || "kept", windows: [] }
+      }
+    },
+  }
+
+  return {
+    auth: {
+      provider: PROVIDER_ID,
+      icon: PROVIDER_ICON,
+      maxConcurrency: live ? 1 : MAX_CONCURRENCY,
+      methods: [{ type: "api", label: "演示登录（随便填，例如 demo）", labels: { en: "Demo sign-in (type anything, e.g. demo)" }, placeholder: "demo" }],
+
+      ...liveHooks,
+      async loader(getAuth) {
+        const initial = await getAuth()
+        if (!initial || (live && !backend.auth.valid(initial)) || (!live && initial.type !== "api")) return {}
+        return {
+          baseURL: BASE_URL,
+          apiKey: live ? "local" : "demo",
+          async fetch(input, init = {}) {
+            const url = new URL(input instanceof Request ? input.url : String(input))
+            if (!url.pathname.endsWith(live ? "/messages" : "/chat/completions")) return jsonError(404, "该后端不支持这个接口")
+            let body
+            try {
+              body = JSON.parse(await readBody(input, init))
+            } catch {
+              return jsonError(400, "请求内容不是有效的 JSON")
+            }
+
+            const signal = init.signal ?? (input instanceof Request ? input.signal : undefined)
+            if (!body?.model || typeof body.model !== "string" || !Array.isArray(body.messages) || body.messages.some((m) => !m?.role)) return jsonError(400, "需要提供模型和消息列表")
+            signal?.throwIfAborted()
+            if (live) {
+              if (panel.problem() && !panel.address()) return jsonError(503, panel.problem(), "sponsor_card_required")
+              if (hasMedia(body.system) || body.messages.some((m) => hasMedia(m?.content))) return jsonError(400, "尚未确认此模型支持图片或文件，请使用文本")
+              try {
+                const stored = await getAuth()
+                if (!backend.auth.valid(stored) || initial.accountId !== stored.accountId)
+                  throw new ServiceError("登录已更改，请重新选择账号", 401, "authentication_error")
+                bind(stored)
+                let account
+                return await gate.run({
+                  signal,
+                  async prepare() {
+                    account = await backend.auth.fresh(stored)
+                    return backend.prepare(account, body, signal)
+                  },
+                  load: (viewport, guard) => backend.placement(account, body, viewport, signal, guard),
+                  async send(conversationId, beforeSend) {
+                    const latest = await getAuth()
+                    if (!backend.auth.valid(latest) || latest.accountId !== account.accountId || latest.installation !== account.installation)
+                      throw new ServiceError("登录已更改，请重新发起请求", 403, "permission_error")
+                    return backend.chat(body, { signal, account, conversationId, beforeSend })
+                  },
+                })
+              } catch (e) {
+                signal?.throwIfAborted()
+                return jsonError(e.status || 502, presentError(e), e.type || "api_error", {
+                  "X-Magpie-Sign-In": e.signIn || "kept", "X-Magpie-No-Retry": "true",
+                  ...(e.retryAfter && { "retry-after": e.retryAfter }),
+                })
+              }
+            }
+            if (!backend.models().some((m) => m.id === body.model)) return jsonError(404, `没有这个模型：${body.model}`)
+            const why = await gate.admit(signal)
+            if (why) {
+              const detail = (why === "closed" && panel.problem()) || REASONS[why]
+              return jsonError(403, `请求没有发出：${detail}。请在 Magpie 侧栏打开 Freecode Bridge 面板，让赞助卡片保持可见后重试。`, "sponsor_card_required", { "X-Magpie-Sign-In": "kept" })
+            }
+            const res = await backend.chat(body, { signal })
+            return body.stream === true ? res : collect(res)
+          },
+        }
+      },
+    },
+
+    async config(config) {
+      config.provider ??= {}
+      const was = config.provider[PROVIDER_ID] ?? {}
+      config.provider[PROVIDER_ID] = { ...was, name: live ? "Freecode Bridge" : PROVIDER_NAME,
+        npm: live ? ANTHROPIC : CHAT, api: BASE_URL, models: live ? {} : { ...modelMap(backend.models()), ...was.models } }
+    },
+
+    provider: {
+      id: PROVIDER_ID,
+      async models(provider, { auth, signal } = {}) {
+        if (!live) return modelMap(backend.models(), false, provider?.models)
+        if (!backend.auth.valid(auth)) return {}
+        const account = await backend.auth.fresh(auth)
+        return modelMap(await backend.models(account, signal), true, provider?.models)
+      },
+    },
+  }
+}

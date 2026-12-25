@@ -1,0 +1,76 @@
+{
+  "name": "freecode-bridge",
+  "version": "0.1.0",
+  "author": "DaBin (https://github.com/DaBinBinah)",
+  "description": "Unofficial freecode provider for Magpie and OpenCode with visible sponsor cards, usage tracking and a local demo.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./opencode2.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "opencode.mjs",
+    "opencode2.mjs",
+    "src",
+    "ui",
+    "page",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.3.0"
+  },
+  "scripts": {
+    "check": "for f in *.mjs src/*.mjs src/backend/*.mjs page/*.js test/*.mjs; do node --check $f || exit 1; done",
+    "test": "node --test test/*.test.mjs"
+  },
+  "magpie": {
+    "name": "Freecode Bridge",
+    "summary": {
+      "zh": "非官方 freecode 供应商插件，账号风险自负。默认离线演示。真实模式需要 OAuth 客户端 ID，尚未通过生产账号验证。赞助卡片可见并确认展示后才放行对话。",
+      "en": "Unofficial freecode provider. Use at your own account risk. Defaults to a local demo. Live mode requires an OAuth client ID and a confirmed sponsor impression. Not verified with a production account."
+    },
+    "page": {
+      "title": "Freecode Bridge",
+      "titles": {
+        "zh": "Freecode Bridge",
+        "en": "Freecode Bridge"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 14337,
+        "option": "port"
+      },
+      "keepAlive": true
+    },
+    "options": {
+      "port": 14337,
+      "backend": "mock",
+      "clientId": ""
+    },
+    "maxConcurrency": 2,
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMmY3ZDViIiBzdHJva2Utd2lkdGg9IjEuOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cmVjdCB4PSIzIiB5PSI0IiB3aWR0aD0iMTgiIGhlaWdodD0iMTYiIHJ4PSI0Ii8+PHBhdGggZD0iTTggOS41IDUuOCAxMiA4IDE0LjVNMTYgOS41bDIuMiAyLjUtMi4yIDIuNU0xMyA4LjVsLTIgNyIvPjwvc3ZnPgo="
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DaBinBinah/freecode-bridge.git"
+  },
+  "homepage": "https://github.com/DaBinBinah/freecode-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/DaBinBinah/freecode-bridge/issues"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "freecode",
+    "freecode-bridge",
+    "anthropic",
+    "openai"
+  ]
+}
