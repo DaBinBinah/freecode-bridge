@@ -355,6 +355,19 @@ test("自动打开面板后等待真实心跳，取消或启动失败不能放�
   assert.equal(timeout.state().stats.impressions, 0)
 })
 
+test("浏览器启动慢时继续等页面，超过 20 秒才停止", async () => {
+  for (const [seconds, expected] of [[15, /page is ready/], [21, /请求没有发出/]]) {
+    let time = 1000
+    const gate = createLiveGate({ configured: true, now: () => time })
+    const attempt = assert.rejects(gate.run({ port: 14200, launch: () => true, prepare() { throw Error("page is ready") } }), expected)
+    await tick()
+    time += seconds * 1000
+    await new Promise((resolve) => setTimeout(resolve, 200)) // 让等待循环先看到页面还没来
+    pulse(gate)
+    await attempt
+  }
+})
+
 test("Velocity 只交给可见页面，SDK 和真实可见时长均达标后才上报一次", async () => {
   let time = Date.now()
   const gate = createLiveGate({ configured: true, now: () => time })

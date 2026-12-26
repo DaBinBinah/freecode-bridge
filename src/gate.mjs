@@ -203,7 +203,8 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       }
       if (!active()) {
         const opened = launch?.(port)
-        await waitForPanel(opened ? 10000 : (launch || panel) ? 5000 : 0)
+        // 浏览器没在运行时，第一次启动可能要十秒左右。页面一连上就继续，不会等满。
+        await waitForPanel(opened ? 20000 : (launch || panel) ? 5000 : 0)
       }
       current = undefined
       // 只在发送模型请求之前等待一次。空卡片没有展示回执，不能拿来放行。
