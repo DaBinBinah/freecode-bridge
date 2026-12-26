@@ -138,8 +138,11 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
     }] })
     if (op === "render") return new Response(null, { status: 204 })
     if (op === "impression") return fail ? json({ ok: false }) : json({ ok: true })
+    if (op === "messages" && body.max_tokens === 1)
+      return new Response('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":1}}\n\n',
+        { headers: { "content-type": "text/event-stream" } })
     if (op === "messages") return body.stream
-      ? new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', { headers: { "content-type": "text/event-stream" } })
+      ? new Response('event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n', { headers: { "content-type": "text/event-stream" } })
       : json({ type: "message", content: [tool], stop_reason: "tool_use" })
     throw Error(op)
   }
@@ -202,12 +205,16 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
       assert.equal(h["x-freecode-conversation-created-at"], sent[0]["x-freecode-conversation-created-at"])
       assert.doesNotMatch(JSON.stringify(h), /local-session|x-freecode-bridge-session/)
     }
+    const empty = await chat({ stream: true, max_tokens: 1 })
+    assert.equal(empty.status, 422)
+    assert.equal(empty.headers.get("X-Magpie-No-Retry"), "true")
+    assert.match((await empty.json()).error.message, /输出预算.*1 tokens/)
     fail = true
     assert.equal((await chat()).status, 403)
-    assert.equal(desk.gate.state().stats.impressions, 2)
+    assert.equal(desk.gate.state().stats.impressions, 3)
     const other = await plugin.auth.loader(async () => ({ ...auth, accountId: "other" }))
     assert.equal((await chat({}, other.fetch)).status, 403)
-    assert.equal(calls.filter((x) => x.op === "messages").length, 2)
+    assert.equal(calls.filter((x) => x.op === "messages").length, 3)
     for (const c of calls) {
       assert.equal(new URL(c.url).origin, "https://api.freecode.sh")
       assert.equal(c.init.headers.authorization, "DPoP access")

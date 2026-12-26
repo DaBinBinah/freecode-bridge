@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto"
 import { createAuth, ServiceError } from "../auth.mjs"
 import { PLUGIN_VERSION } from "../manifest.mjs"
+import { applyBudget, modelLimits } from "../limits.mjs"
+import { checkedJSON } from "../reply.mjs"
 import { buildUsage } from "../usage.mjs"
 
 const WORKSPACE = "/api/workspace"
@@ -81,10 +83,10 @@ export function createFreecodeBackend(options) {
     kind: "freecode", auth,
     async models(account, signal) {
       const data = await catalog(account, signal)
-      return data.models.map((m) => ({
-        id: m.id, name: text(m.label) || text(m.name) || m.id, tools: m.tool_call !== false,
-        context: m.contextWindow ?? m.limit?.context, output: m.maxOutputTokens ?? m.limit?.output,
-      }))
+      return data.models.map((m) => {
+        const { context, output } = modelLimits(m, options)
+        return { id: m.id, name: text(m.label) || text(m.name) || m.id, tools: m.tool_call !== false, context, output }
+      })
     },
     async usage(account, signal) {
       return (await usage(account, await catalog(account, signal).catch(() => null), signal)).card
@@ -95,6 +97,7 @@ export function createFreecodeBackend(options) {
       const model = data.models.find((m) => m?.id === body.model)
       if (!model) throw new ServiceError("当前账号没有这个 freecode 模型", 404, "model_not_found")
       if (model.tool_call === false && body.tools?.length) throw new ServiceError("此模型不支持工具调用", 400, "invalid_request_error")
+      applyBudget(body, modelLimits(model, options))
       const quota = await usage(account, data, signal)
       return { model: { id: model.id, name: text(model.label) || text(model.name) || model.id }, card: quota.card, check: () => quota.check(body.model) }
     },
@@ -144,7 +147,8 @@ export function createFreecodeBackend(options) {
         await res.body?.cancel()
         throw new ServiceError("freecode 返回了不支持的对话格式")
       }
-      return new Response(res.body, { headers: { "content-type": type, "cache-control": "no-store" } })
+      const content = stream ? res.body : await checkedJSON(res, body.max_tokens)
+      return new Response(content, { headers: { "content-type": type, "cache-control": "no-store", "X-Magpie-No-Retry": "true" } })
     },
   }
 }

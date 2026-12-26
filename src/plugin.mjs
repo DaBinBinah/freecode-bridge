@@ -1,3 +1,4 @@
+import { checkedStream } from "./reply.mjs"
 import { createSessions, createTurnQueue } from "./turns.mjs"
 import { createBackend } from "./backend/index.mjs"
 import { ServiceError } from "./auth.mjs"
@@ -53,7 +54,10 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
   const kind = options.backend ?? process.env.FREECODE_BRIDGE_BACKEND ?? DEFAULT_BACKEND
   const live = kind === "freecode"
   const clientId = live ? (options.clientId?.trim() || process.env.FREECODE_BRIDGE_CLIENT_ID?.trim() || DEFAULT_CLIENT_ID) : ""
-  const backend = createBackend(kind, { client, clientId, verifyDevice: options.verifyDevice })
+  const backend = createBackend(kind, {
+    client, clientId, verifyDevice: options.verifyDevice,
+    contextWindow: options.contextWindow, maxOutputTokens: options.maxOutputTokens,
+  })
   const desk = openDesk(port, backend, clientId)
   const { gate, panel } = desk
   // Magpie 可能把另一个账号作为重试目标。只有同一个账号可使用当前侧栏。
@@ -135,7 +139,7 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
                       throw new ServiceError("登录已更改，请重新发起请求", 403, "permission_error")
                     return latest
                   }
-                  return gate.run({
+                  const response = await gate.run({
                     waitForSponsor: body.stream === true,
                     signal,
                     port: panel.address()?.port,
@@ -150,6 +154,9 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
                       return backend.chat(body, { signal, account, conversationId, createdAt: conversation.createdAt, beforeSend })
                     },
                   })
+                  if (body.stream !== true) return response
+                  const stream = await checkedStream(response.body, body.max_tokens, signal)
+                  return new Response(stream, { headers: response.headers })
                 })
               } catch (e) {
                 if (e.code === "device_verification_required")
