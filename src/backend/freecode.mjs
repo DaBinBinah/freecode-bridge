@@ -98,8 +98,7 @@ export function createFreecodeBackend(options) {
       const quota = await usage(account, data, signal)
       return { model: { id: model.id, name: text(model.label) || text(model.name) || model.id }, card: quota.card, check: () => quota.check(body.model) }
     },
-    async placement(account, body, viewport, signal, beforeSend) {
-      const conversationId = randomUUID()
+    async placement(account, body, viewport, signal, beforeSend, conversationId = randomUUID()) {
       const turnNumber = body.messages.filter(isPrompt).length
       const data = await request(account, ADS + "fill", { signal, beforeSend, body: {
         surface: "desktop", clientFamily: "desktop", clientVersion: PLUGIN_VERSION,
@@ -133,11 +132,12 @@ export function createFreecodeBackend(options) {
       }
       return attach(data)
     },
-    async chat(body, { account, signal, beforeSend, conversationId }) {
+    async chat(body, { account, signal, beforeSend, conversationId, createdAt }) {
       const stream = body.stream === true
       const res = await request(account, WORKSPACE + "/inference/v1/messages", {
         body, stream, raw: true, signal, beforeSend, timeout: 600_000,
-        headers: { "anthropic-version": "2023-06-01", "x-freecode-surface": "desktop", "x-freecode-conversation": conversationId },
+        headers: { "anthropic-version": "2023-06-01", "x-freecode-surface": "desktop", "x-freecode-conversation": conversationId,
+          "x-freecode-conversation-created-at": String(createdAt ?? Date.now()) },
       })
       const type = stream ? "text/event-stream" : "application/json"
       if (res.status !== 200 || !res.headers.get("content-type")?.startsWith(type)) {

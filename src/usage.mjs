@@ -15,21 +15,21 @@ function meter(name, pool) {
 export function buildUsage(data, catalog) {
   const daily = meter("每日额度", data?.usage?.today)
   if (!daily) throw new ServiceError("没有读到有效的 freecode 每日额度")
-  const windows = [daily]
+  const windows = [{ ...daily, free: true, span: 86400 }]
   const promotions = new Map()
   for (const pool of [catalog?.promotion, catalog?.astraPromotion]) {
     if (!pool?.model || promotions.has(pool.model)) continue
     const row = meter(pool.label || pool.model, pool)
     if (!row) continue
     promotions.set(pool.model, { row, unavailable: pool.available === false })
-    windows.push(row)
+    windows.push({ ...row, model: pool.model, free: true, ...(pool.available === false && { aside: true }) })
   }
   return {
     card: { plan: "freecode", signIn: "kept", windows },
     check(model) {
       const promo = promotions.get(model)
       const row = promo?.row ?? daily
-      if (row.used < 100 && !promo?.unavailable) return
+      if (row.used < 100 && !(promo ? promo.unavailable : data.usage.today.available === false)) return
       const reset = row.resetsAt ? `，重置时间为 ${row.resetsAt}` : ""
       throw new ServiceError(`${row.name}${row.used >= 100 ? "已用完" : "不可用"}${reset}。`, 429, "rate_limit_error")
     },

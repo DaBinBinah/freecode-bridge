@@ -161,9 +161,13 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
     if (retryAt > now()) {
       const seconds = Math.ceil((retryAt - now()) / 1000)
       stats.held++
+      if (resultState === "limited")
+        throw Object.assign(new Error(`freecode 暂时限制了请求，请在 ${seconds} 秒后重试。`),
+          { status: 429, type: "rate_limit_error", retryAfter: String(seconds) })
       throw Object.assign(new Error(`freecode 暂无赞助卡片，请在 ${seconds} 秒后重试，无需重新登录。`),
         { status: 403, type: "sponsor_card_required", retryAfter: String(seconds) })
     }
+    retryAt = 0
     busy = true
     requestId++
     model = undefined
@@ -211,7 +215,7 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       const end = elapsed() + (item.sdk ? 25000 : 12000)
       while (blocked()) {
         signal?.throwIfAborted()
-        if (item.failed?.type === "sponsor_card_required") throw item.failed
+        if (["sponsor_card_required", "rate_limit_error"].includes(item.failed?.type)) throw item.failed
         if (item.failed || item.expiresAt <= now() || elapsed() >= end) throw sponsorError(blocked(), port)
         // 尚在加载时允许切回窗口。失焦期间不计时，卡片已确认后仍须在前台。
         if (!active() && (item.confirmed || !launch)) throw sponsorError(blocked(), port)
@@ -229,9 +233,10 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       return response
     } catch (error) {
       stats.held++
-      if (error.panelReason === "noFill" && error.retryAfter) retryAt = now() + Number(error.retryAfter) * 1000
+      const limited = error.status === 429 && error.retryAfter
+      if ((error.panelReason === "noFill" || limited) && error.retryAfter) retryAt = now() + Number(error.retryAfter) * 1000
       resultState = error.panelReason || (error.code === "device_verification_required" ? "device"
-        : error.status === 401 ? "login" : error.status === 429 ? "quota"
+        : error.status === 401 ? "login" : limited ? "limited" : [402, 429].includes(error.status) ? "quota"
         : resultState === "sending" ? "rejected" : error.type === "sponsor_card_required" ? "failed" : "stopped")
       if (current === item && !item?.confirmed) current = undefined
       throw error

@@ -157,7 +157,12 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
     assert.deepEqual(provider.models, {})
     assert.deepEqual(Object.keys(await plugin.provider.models(provider, { auth })), ["from-server"])
     const { fetch } = await plugin.auth.loader(async () => auth)
-    const chat = (patch, send = fetch) => send("http://127.0.0.1:14337/v1/messages", { method: "POST", headers: { "x-api-key": "magpie-secret" },
+    const headers = { "x-api-key": "magpie-secret" }
+    const tag = (providerID) => plugin["chat.headers"]({ sessionID: "local-session", model: { providerID } }, { headers })
+    await tag("other")
+    assert.equal(Object.keys(headers).length, 1)
+    await tag("freecode-bridge")
+    const chat = (patch, send = fetch) => send("http://127.0.0.1:14337/v1/messages", { method: "POST", headers,
       body: JSON.stringify({ model: "from-server", messages: [{ role: "user", content: "hi" }], max_tokens: 128, ...patch }) })
     assert.equal((await chat()).status, 403)
     assert.equal(calls.length, 1)
@@ -182,9 +187,21 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
     assert.equal(calls.at(-1).body.tools[0].name, tool.name)
     assert.equal(calls.at(-1).body.model, "from-server")
     assert.deepEqual(desk.gate.state().model, { id: "from-server", name: "Live" })
+    await tag("freecode-bridge")
     const stream = await chat({ stream: true, messages: [{ role: "user", content: "hi" }, { role: "assistant", content: [tool] },
       { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] }] })
     assert.match(await stream.text(), /event: message_stop/)
+    const fills = calls.filter((c) => c.op === "fill").map((c) => c.body)
+    assert.equal(fills.length, 2)
+    assert.equal(fills[0].conversationId, fills[1].conversationId)
+    assert.notEqual(fills[0].turnId, fills[1].turnId)
+    const sent = calls.filter((c) => c.op === "messages").map((c) => c.init.headers)
+    for (const h of sent) {
+      assert.equal(h["x-freecode-conversation"], fills[0].conversationId)
+      assert.match(h["x-freecode-conversation-created-at"], /^\d{13}$/)
+      assert.equal(h["x-freecode-conversation-created-at"], sent[0]["x-freecode-conversation-created-at"])
+      assert.doesNotMatch(JSON.stringify(h), /local-session|x-freecode-bridge-session/)
+    }
     fail = true
     assert.equal((await chat()).status, 403)
     assert.equal(desk.gate.state().stats.impressions, 2)
@@ -445,4 +462,47 @@ test("赞助位空缺时显示服务端冷却时间，冷却内不重复加载�
   await assert.rejects(run(), /60 秒/)
   assert.equal(fills, 2)
   assert.equal(gate.state().stats.impressions, 0)
+})
+
+test("429 兼容响应头日期和嵌套等待时间，冷却时不申请新卡片，不重放请求", async () => {
+  let t = Date.now(), calls = 0
+  const gate = createLiveGate({ configured: true, now: () => t })
+  const auth = createAuth({ clientId: "test", fetchImpl: async () => {
+    calls++
+    return json({ error: { retry_after_seconds: 8.2, message: "secret" } }, 429)
+  } })
+  const run = () => gate.run({ prepare() {}, load: () => auth.request(authOf(), "/api/workspace/monetization/fill"), send: () => assert.fail() })
+  pulse(gate)
+  await assert.rejects(run(), (e) => e.status === 429 && e.retryAfter === "9" && !e.message.includes("secret"))
+  assert.equal(gate.state().resultState, "limited")
+  assert.equal(gate.state().retryAt, t + 9000)
+  t += 4000
+  await assert.rejects(run(), (e) => e.status === 429 && e.retryAfter === "5")
+  assert.equal(calls, 1)
+  t += 5000
+  pulse(gate)
+  await assert.rejects(run(), /9 秒/)
+  assert.equal(calls, 2)
+  assert.equal(gate.state().stats.impressions, 0)
+  for (const [header, hint, expected] of [["12", 42, "12"], ["bad", "42", "42"], ["-1", -2, undefined],
+    ["99999999999", true, undefined], [new Date(Date.now() + 60000).toUTCString(), 42, "date"]]) {
+    const a = createAuth({ clientId: "test", fetchImpl: async () => json({ retry_after_seconds: hint }, 429, { "retry-after": header }) })
+    await assert.rejects(a.request(authOf(), "/api/workspace/usage"), (e) =>
+      expected === "date" ? Number(e.retryAfter) >= 58 && Number(e.retryAfter) <= 60 : e.retryAfter === expected)
+  }
+})
+
+test("不可用的每日额度与模型活动额度分别检查，活动额度带上模型标识", () => {
+  const daily = meter(0.1)
+  daily.usage.today.available = false
+  const { card, check } = buildUsage(daily, {
+    promotion: { label: "活动", model: "bonus", usedRatio: 0.2 },
+    astraPromotion: { model: "paused", available: false, usedRatio: 0.4 },
+  })
+  assert.equal(card.windows[0].display, "当前不可用")
+  assert.equal(card.windows[1].model, "bonus")
+  assert.equal(card.windows[2].aside, true)
+  assert.throws(() => check("free"), /不可用/)
+  assert.throws(() => check("paused"), /不可用/)
+  check("bonus")
 })

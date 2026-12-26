@@ -1,6 +1,6 @@
 {
   "name": "freecode-bridge",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "author": "DaBin (https://github.com/DaBinBinah)",
   "description": "Unofficial freecode provider for Magpie and OpenCode with browser sign-in, live account models, usage and visible sponsor cards.",
   "type": "module",

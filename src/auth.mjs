@@ -38,6 +38,16 @@ async function readJson(res) {
   try { return await res.json() } catch { throw new ServiceError("freecode 返回的数据格式不正确") }
 }
 
+function retrySeconds(header, data) {
+  function seconds(value) {
+    if (typeof value !== "number" && !(typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value))) return
+    const n = Math.ceil(Number(value))
+    if (n > 0 && n <= 86400) return String(n)
+  }
+  const date = header?.endsWith(" GMT") ? (Date.parse(header) - Date.now()) / 1000 : undefined
+  return seconds(header) ?? seconds(date) ?? seconds(data?.retry_after_seconds) ?? seconds(data?.error?.retry_after_seconds)
+}
+
 async function failure(res) {
   const data = await res.json().catch(() => null)
   const code = data?.error?.code ?? data?.code ?? data?.error
@@ -48,9 +58,9 @@ async function failure(res) {
     return error
   }
   if (res.status === 429 || res.status === 402) {
-    const after = res.headers.get("retry-after")
-    const wait = /^\d+$/.test(after) ? after : undefined
-    return new ServiceError("freecode 额度不足或请求过于频繁。" + (wait ? `请在 ${wait} 秒后重试。` : "请查看额度和重置时间。"), res.status, "rate_limit_error", wait)
+    const wait = retrySeconds(res.headers.get("retry-after"), data)
+    const message = res.status === 402 ? "freecode 额度不足。" : "freecode 暂时限制了请求。"
+    return new ServiceError(message + (wait ? `请在 ${wait} 秒后重试。` : "请查看额度和重置时间。"), res.status, "rate_limit_error", wait)
   }
   return new ServiceError(`freecode 拒绝了请求（HTTP ${res.status}）`, res.status)
 }

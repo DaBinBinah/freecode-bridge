@@ -208,7 +208,8 @@
     $("quota").replaceChildren()
     for (const row of usage?.windows || []) {
       const div = document.createElement("div")
-      div.textContent = row.name + " · " + row.display
+      const model = row.model && row.model !== row.name ? " (" + row.model + ")" : ""
+      div.textContent = row.name + model + " · " + row.display
       const bar = document.createElement("progress")
       bar.max = 100
       bar.value = 100 - row.used
@@ -274,12 +275,15 @@
       }
       const loginHint = live && !s.card && s.loginState !== "ready" && ["idle", "focus"].includes(s.reason) && s.loginState
       const status = mediaError ? "media" : loginHint || s.resultState || (!live || document.hasFocus() ? (s.open ? "open" : s.reason) : "focus")
-      show(status, status === "sent" || status === "open")
-      if (status === "noFill" && s.retryAt) {
+      show(status === "limited" ? "quota" : status, status === "sent" || status === "open")
+      if ((status === "noFill" || status === "limited") && s.retryAt) {
         const seconds = Math.ceil((s.retryAt - Date.now()) / 1000)
+        const limited = status === "limited"
+        const zh = limited ? "freecode 暂时限制了请求" : "freecode 暂无赞助卡片"
+        const en = limited ? "Freecode rate limit reached" : "No sponsor card available"
         $("status").textContent = lang === "zh"
-          ? seconds > 0 ? `freecode 暂无赞助卡片，${seconds} 秒后可重试。无需重新登录。` : "可以重新测试模型了。"
-          : seconds > 0 ? `No sponsor card available. Retry in ${seconds}s. No sign-in needed.` : "You can test the model again."
+          ? seconds > 0 ? `${zh}，${seconds} 秒后可重试。无需重新登录。` : "可以重新测试模型了。"
+          : seconds > 0 ? `${en}. Retry in ${seconds}s. No sign-in needed.` : "You can test the model again."
       }
       for (const k of ["impressions", "admitted", "held"]) $(k).textContent = s.stats[k]
     } catch {

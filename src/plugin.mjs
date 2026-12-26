@@ -1,3 +1,4 @@
+import { createSessions, createTurnQueue } from "./turns.mjs"
 import { createBackend } from "./backend/index.mjs"
 import { ServiceError } from "./auth.mjs"
 import { collect, jsonError } from "./chat.mjs"
@@ -13,7 +14,7 @@ function openDesk(port, backend, clientId) {
   if (!desks.has(port)) {
     const gate = backend.kind === "freecode" ? createLiveGate({ configured: !!clientId }) : createGate({ placements: backend.placements(), onImpression: backend.impression })
     const panel = createPanelServer({ gate, port, onError: (e) => console.error(`freecode-bridge: ${e.message}`) })
-    desks.set(port, { kind: backend.kind, gate, panel, clientId, launch: createPanelLauncher() })
+    desks.set(port, { kind: backend.kind, gate, panel, clientId, launch: createPanelLauncher(), sessions: createSessions(), runTurn: createTurnQueue() })
   }
   const desk = desks.get(port)
   if (desk.kind !== backend.kind || desk.clientId !== clientId) throw new Error("面板配置已改变，请重新启动 Magpie 插件宿主")
@@ -84,6 +85,9 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
   }
 
   return {
+    async "chat.headers"(input, output) {
+      if (live && input?.model?.providerID === PROVIDER_ID) desk.sessions.tag(input.sessionID, output.headers)
+    },
     auth: {
       provider: PROVIDER_ID,
       icon: PROVIDER_ICON,
@@ -115,28 +119,32 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
               if (panel.problem() && !panel.address()) return jsonError(503, panel.problem(), "sponsor_card_required")
               if (hasMedia(body.system) || body.messages.some((m) => hasMedia(m?.content))) return jsonError(400, "尚未确认此模型支持图片或文件，请使用文本")
               try {
-                const stored = await getAuth()
-                if (!backend.auth.valid(stored) || initial.accountId !== stored.accountId)
-                  throw new ServiceError("登录已更改，请重新选择账号", 401, "authentication_error")
-                bind(stored)
-                if (desk.verification?.installation === stored.installation && desk.verification.until > Date.now())
-                  throw desk.verification.error
-                let account
-                return await gate.run({
-                  signal,
-                  port: panel.address()?.port,
-                  launch: options.autoOpenPanel === false ? undefined : desk.launch,
-                  async prepare() {
-                    account = await backend.auth.fresh(stored)
-                    return backend.prepare(account, body, signal)
-                  },
-                  load: (viewport, guard) => backend.placement(account, body, viewport, signal, guard),
-                  async send(conversationId, beforeSend) {
-                    const latest = await getAuth()
-                    if (!backend.auth.valid(latest) || latest.accountId !== account.accountId || latest.installation !== account.installation)
-                      throw new ServiceError("登录已更改，请重新发起请求", 403, "permission_error")
-                    return backend.chat(body, { signal, account, conversationId, beforeSend })
-                  },
+                return await desk.runTurn(signal, async () => {
+                  const stored = await getAuth()
+                  if (!backend.auth.valid(stored) || initial.accountId !== stored.accountId || initial.installation !== stored.installation)
+                    throw new ServiceError("登录已更改，请重新选择账号", 401, "authentication_error")
+                  bind(stored)
+                  if (desk.verification?.installation === stored.installation && desk.verification.until > Date.now())
+                    throw desk.verification.error
+                  const headers = init.headers ?? (input instanceof Request ? input.headers : undefined)
+                  const conversation = desk.sessions.conversation(headers, stored)
+                  let account
+                  return gate.run({
+                    signal,
+                    port: panel.address()?.port,
+                    launch: options.autoOpenPanel === false ? undefined : desk.launch,
+                    async prepare() {
+                      account = await backend.auth.fresh(stored)
+                      return backend.prepare(account, body, signal)
+                    },
+                    load: (viewport, guard) => backend.placement(account, body, viewport, signal, guard, conversation.id),
+                    async send(conversationId, beforeSend) {
+                      const latest = await getAuth()
+                      if (!backend.auth.valid(latest) || latest.accountId !== account.accountId || latest.installation !== account.installation)
+                        throw new ServiceError("登录已更改，请重新发起请求", 403, "permission_error")
+                      return backend.chat(body, { signal, account, conversationId, createdAt: conversation.createdAt, beforeSend })
+                    },
+                  })
                 })
               } catch (e) {
                 if (e.code === "device_verification_required")
