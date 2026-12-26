@@ -2,7 +2,7 @@ import { checkedStream } from "./reply.mjs"
 import { createSessions, createTurnQueue } from "./turns.mjs"
 import { createBackend } from "./backend/index.mjs"
 import { ServiceError } from "./auth.mjs"
-import { collect, jsonError } from "./chat.mjs"
+import { collect, jsonError, replyDirectly } from "./chat.mjs"
 import { createGate, createLiveGate, REASONS } from "./gate.mjs"
 import { BASE_URL, CHAT, DEFAULT_BACKEND, DEFAULT_CLIENT_ID, DEFAULT_PORT, MAX_CONCURRENCY, PROVIDER_ICON, PROVIDER_ID, PROVIDER_NAME } from "./manifest.mjs"
 import { createPanelLauncher, createPanelServer } from "./panel-server.mjs"
@@ -122,6 +122,7 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
             if (live) {
               if (panel.problem() && !panel.address()) return jsonError(503, panel.problem(), "sponsor_card_required")
               if (hasMedia(body.system) || body.messages.some((m) => hasMedia(m?.content))) return jsonError(400, "尚未确认此模型支持图片或文件，请使用文本")
+              if (options.directReply !== false) replyDirectly(body)
               try {
                 return await desk.runTurn(signal, async () => {
                   const stored = await getAuth()
@@ -155,7 +156,7 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
                     },
                   })
                   if (body.stream !== true) return response
-                  const stream = await checkedStream(response.body, body.max_tokens, signal)
+                  const stream = await gate.reply(checkedStream(response.body, body.max_tokens, signal))
                   return new Response(stream, { headers: response.headers })
                 })
               } catch (e) {
@@ -163,7 +164,7 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
                   desk.verification = { installation: initial.installation, until: Date.now() + 60000, error: e }
                 signal?.throwIfAborted()
                 return jsonError(e.status || 502, presentError(e), e.type || "api_error", {
-                  "X-Magpie-Sign-In": e.signIn || "kept", "X-Magpie-No-Retry": "true",
+                  "X-Magpie-Sign-In": e.signIn || "kept", "X-Should-Retry": "false",
                   ...(e.retryAfter && { "retry-after": e.retryAfter }),
                 })
               }

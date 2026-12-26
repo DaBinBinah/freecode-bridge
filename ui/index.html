@@ -87,6 +87,7 @@
       live: "使用你自己的 freecode 账号。赞助匹配可能使用部分请求文本。",
       terms: "服务条款", privacy: "隐私政策", choices: "管理数据授权", ad: "赞助", visit: "了解更多",
       sending: "展示已确认，正在等待模型响应…", sent: "模型已响应。",
+      thinking: "模型正在思考…", empty: "模型没有写出正文。请查看调用工具中的提示。",
       device: "freecode 要求验证设备。请在登录时查看设备授权选项。",
       rejected: "赞助展示已确认，模型请求失败。请查看调用工具中的错误提示。", stopped: "请求已停止。请查看调用工具中的错误提示。",
       focusLost: "请求已停止。请让赞助卡片重新可见后重试。",
@@ -108,6 +109,7 @@
       live: "Use your own freecode account. Sponsor matching may use part of your prompt.",
       terms: "Terms", privacy: "Privacy", choices: "Data preferences", ad: "Sponsored", visit: "Learn more",
       sending: "Impression confirmed. Waiting for the model…", sent: "The model responded.",
+      thinking: "The model is thinking…", empty: "The model wrote no answer. Check the message in your chat.",
       device: "Device verification required. Check the device options when signing in.",
       rejected: "Impression confirmed. Model request failed. Check the error in your chat.", stopped: "Request stopped. Check the error in your chat.",
       focusLost: "Request stopped. Make the sponsor card visible and retry.",
@@ -297,8 +299,13 @@
       const reason = !live || shown ? (s.open ? "open" : s.reason) : "focus"
       const hint = reason !== "focus" ? reason : !s.busy ? "idle" : probe ? "covered" : "focus"
       const status = mediaError ? "media" : loginHint || s.resultState || hint
-      show(status === "limited" ? "quota" : status === "waitingSponsor" ? "loading" : status, status === "sent" || status === "open")
-      if (status === "waitingSponsor" && s.retryAt) {
+      show(status === "limited" ? "quota" : status === "waitingSponsor" ? "loading" : status, ["sent", "thinking", "open"].includes(status))
+      if (status === "thinking" && s.thinkingSince) {
+        const seconds = Math.max(0, Math.floor((Date.now() - s.thinkingSince) / 1000))
+        $("status").textContent = lang === "zh"
+          ? `模型正在思考，已用 ${seconds} 秒。复杂任务可能需要几分钟。`
+          : `The model has been thinking for ${seconds}s. Complex tasks can take minutes.`
+      } else if (status === "waitingSponsor" && s.retryAt) {
         const seconds = Math.max(0, Math.ceil((s.retryAt - Date.now()) / 1000))
         $("status").textContent = lang === "zh"
           ? `暂无赞助卡片，${seconds} 秒后自动再申请一次。请保持窗口可见，无需重发消息。`

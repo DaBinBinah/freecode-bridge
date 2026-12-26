@@ -148,7 +148,7 @@ export function createFreecodeBackend(options) {
         throw new ServiceError("freecode 返回了不支持的对话格式")
       }
       const content = stream ? res.body : await checkedJSON(res, body.max_tokens)
-      return new Response(content, { headers: { "content-type": type, "cache-control": "no-store", "X-Magpie-No-Retry": "true" } })
+      return new Response(content, { headers: { "content-type": type, "cache-control": "no-store" } })
     },
   }
 }

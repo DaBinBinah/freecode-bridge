@@ -83,7 +83,7 @@ export function createGate({ placements, onImpression = () => {}, rules = {}, no
 export function createLiveGate({ configured, now = Date.now } = {}) {
   const stats = { impressions: 0, admitted: 0, held: 0 }
   const reported = new Map()
-  let loginState = "login", resultState, model, requestId = 0, retryAt = 0
+  let loginState = "login", resultState, model, requestId = 0, retryAt = 0, thinkingSince = 0
   // 心跳和可见时长不受系统校时影响，绝对过期时间仍使用服务端时间戳。
   const elapsed = now === Date.now ? () => performance.now() : now
   const heartbeatMs = 250
@@ -276,9 +276,24 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       busy = false
     }
   }
+  // 响应头先到，正文可能几分钟后才来。上游不传思考内容，面板只能显示已等待多久。
+  async function reply(work) {
+    const id = requestId
+    resultState = "thinking"
+    thinkingSince = now()
+    const settle = (value) => { if (id === requestId && resultState === "thinking") resultState = value }
+    try {
+      const result = await work
+      settle("sent")
+      return result
+    } catch (error) {
+      settle(error.status === 422 ? "empty" : "stopped")
+      throw error
+    }
+  }
   return {
-    beat, blocked, run,
-    progress: () => ({ busy, last: resultState, ...(retryAt > now() && { retryAt }) }),
+    beat, blocked, run, reply,
+    progress: () => ({ busy, last: resultState, ...(resultState === "thinking" && { thinkingSince }), ...(retryAt > now() && { retryAt }) }),
     setLoginState(value) {
       loginState = value
       if (value !== "ready") usage = model = undefined
@@ -286,7 +301,7 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
     setUsage(value) { usage = value },
     state(viewer) {
       const item = current?.expiresAt > now() && (!current.sdk || current.viewer === viewer) ? current : null
-      return { demo: false, heartbeatMs, loginState, model, resultState, requestId, busy, retryAt, reason: blocked(), open: !blocked(), stats: { ...stats }, usage,
+      return { demo: false, heartbeatMs, loginState, model, resultState, thinkingSince, requestId, busy, retryAt, reason: blocked(), open: !blocked(), stats: { ...stats }, usage,
         card: item ? { ...item.card, sdk: item.sdk, filled: !!item.filled, rendered: !!item.rendered, counted: !!item.confirmed } : null }
     },
   }

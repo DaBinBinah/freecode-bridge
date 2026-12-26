@@ -42,7 +42,7 @@ async function panel(probe) {
   await next()
   observe([{ isIntersecting: true, intersectionRatio: 1 }])
   await tick()
-  return { document, nodes, async beat() { await next(); return last } }
+  return { document, nodes, state, async beat() { await next(); return last } }
 }
 
 test("浮窗无需输入焦点，但必须核实卡片位置，隐藏、遮挡、查询失败均停止计时", async () => {
@@ -72,4 +72,18 @@ test("普通网页失焦时仍暂停，重新聚焦后恢复", async () => {
   assert.equal((await ui.beat()).visible, false)
   ui.document.hasFocus = () => true
   assert.equal((await ui.beat()).visible, true)
+})
+
+test("思考期间显示已用时间，空回复给出提示，不误报模型已响应", async () => {
+  const ui = await panel()
+  const text = () => ui.nodes.get("status").textContent
+  Object.assign(ui.state, { resultState: "thinking", thinkingSince: Date.now() - 65_000 })
+  await ui.beat()
+  assert.match(text(), /正在思考，已用 6[56] 秒/)
+  ui.state.resultState = "empty"
+  await ui.beat()
+  assert.match(text(), /没有写出正文/)
+  ui.state.resultState = "sent"
+  await ui.beat()
+  assert.equal(text(), "模型已响应。")
 })

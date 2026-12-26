@@ -1,6 +1,18 @@
 export const jsonError = (status, message, type = "invalid_request_error", headers = {}) =>
   new Response(JSON.stringify({ error: { message, type } }), { status, headers: { "content-type": "application/json", ...headers } })
 
+// freecode 会给每个请求加上编程助手设定。普通聊天没有工具，模型却以为自己有工作区，
+// 会反复盘算读写文件，直到用完输出预算，或者去调用不存在的工具。
+// 上游不接受关闭思考的参数，只能在没有工具时如实说明。带工具的请求保持原样。
+export const DIRECT_REPLY = "This conversation has no workspace, files or tools. Do not plan file edits, commands or tool calls. " +
+  "Keep internal reasoning brief and write the complete answer directly in your reply, in the user's language."
+
+export function replyDirectly(body) {
+  if (body.tools?.length) return
+  const system = typeof body.system === "string" ? body.system.trim() && [{ type: "text", text: body.system }] : body.system
+  body.system = [...(system || []), { type: "text", text: DIRECT_REPLY }]
+}
+
 // 客户端要的是非流式：把流合并成一个完整回复。
 export async function collect(res) {
   const out = { id: "", object: "chat.completion", created: 0, model: "", choices: [] }

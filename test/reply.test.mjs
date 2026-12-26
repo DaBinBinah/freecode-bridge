@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { applyBudget, modelLimits } from "../src/limits.mjs"
 import { checkedJSON, checkedStream } from "../src/reply.mjs"
+import { DIRECT_REPLY, replyDirectly } from "../src/chat.mjs"
+import { createLiveGate } from "../src/gate.mjs"
 
 const flash = { id: "free", label: "DeepSeek 4.1 Flash 12-14" }
 const message = (content = [], stop_reason = "max_tokens") => ({
@@ -104,4 +106,49 @@ test("等待正文时取消会传递到上游并结束等待", async () => {
   abort.abort()
   await assert.rejects(pending, { name: "AbortError" })
   assert.ok(stopped)
+})
+
+test("响应头到达后面板显示思考中，有正文才算已响应，空回复与取消分别标明", async () => {
+  let t = 5000
+  const gate = createLiveGate({ configured: true, now: () => t })
+  const defer = () => {
+    let settle
+    const work = new Promise((resolve, reject) => { settle = { resolve, reject } })
+    return { work, ...settle }
+  }
+  const last = () => gate.state().resultState
+  let job = defer()
+  let pending = gate.reply(job.work)
+  t += 9000
+  assert.equal(last(), "thinking")
+  assert.equal(gate.progress().thinkingSince, 5000)
+  job.resolve("ok")
+  assert.equal(await pending, "ok")
+  assert.equal(last(), "sent")
+  assert.equal(gate.progress().thinkingSince, undefined)
+  for (const [error, expected] of [[Object.assign(new Error("empty"), { status: 422 }), "empty"],
+    [new DOMException("Aborted", "AbortError"), "stopped"]]) {
+    job = defer()
+    pending = gate.reply(job.work)
+    job.reject(error)
+    await assert.rejects(pending, (e) => e === error)
+    assert.equal(last(), expected)
+  }
+})
+
+test("没有工具时说明没有工作区，保留原有系统提示，带工具的请求不改动", () => {
+  const direct = { type: "text", text: DIRECT_REPLY }
+  const own = { type: "text", text: "own", cache_control: { type: "ephemeral" } }
+  for (const [system, expected] of [[undefined, [direct]], ["", [direct]], [[], [direct]],
+    ["own", [{ type: "text", text: "own" }, direct]], [[own], [own, direct]]]) {
+    for (const tools of [undefined, []]) {
+      const body = { system, tools, messages: [{ role: "user", content: "hi" }] }
+      replyDirectly(body)
+      assert.deepEqual(body.system, expected)
+      assert.deepEqual(body.messages, [{ role: "user", content: "hi" }])
+    }
+  }
+  const agent = { system: "own", tools: [{ name: "read" }] }
+  replyDirectly(agent)
+  assert.deepEqual(agent, { system: "own", tools: [{ name: "read" }] })
 })

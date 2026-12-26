@@ -177,7 +177,7 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
     ratio = 1
     const quota = await chat()
     assert.equal(quota.status, 429)
-    assert.equal(quota.headers.get("X-Magpie-No-Retry"), "true")
+    assert.equal(quota.headers.get("X-Should-Retry"), "false")
     assert.match(await quota.text(), /2030-01-02/)
     assert.equal(token, 0)
     ratio = 0.25
@@ -194,6 +194,7 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
     const stream = await chat({ stream: true, messages: [{ role: "user", content: "hi" }, { role: "assistant", content: [tool] },
       { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] }] })
     assert.match(await stream.text(), /event: message_stop/)
+    assert.equal(desk.gate.state().resultState, "sent")
     const fills = calls.filter((c) => c.op === "fill").map((c) => c.body)
     assert.equal(fills.length, 2)
     assert.equal(fills[0].conversationId, fills[1].conversationId)
@@ -205,9 +206,14 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
       assert.equal(h["x-freecode-conversation-created-at"], sent[0]["x-freecode-conversation-created-at"])
       assert.doesNotMatch(JSON.stringify(h), /local-session|x-freecode-bridge-session/)
     }
+    const bodies = (op) => calls.filter((c) => c.op === op).map((c) => c.body)
+    assert.equal(bodies("messages")[0].system, undefined)
+    assert.match(JSON.stringify(bodies("messages")[1].system), /no workspace, files or tools/)
+    assert.doesNotMatch(JSON.stringify(bodies("fill")), /no workspace/)
     const empty = await chat({ stream: true, max_tokens: 1 })
     assert.equal(empty.status, 422)
-    assert.equal(empty.headers.get("X-Magpie-No-Retry"), "true")
+    assert.equal(empty.headers.get("X-Should-Retry"), "false")
+    assert.equal(desk.gate.state().resultState, "empty")
     assert.match((await empty.json()).error.message, /输出预算.*1 tokens/)
     fail = true
     assert.equal((await chat()).status, 403)
@@ -669,7 +675,7 @@ test("流式插件等待时登录变更，停止在第二次请求卡片之前",
     const response = await pending
     assert.equal(response.status, 403)
     assert.match(await response.text(), /登录已更改/)
-    assert.equal(response.headers.get("x-magpie-no-retry"), "true")
+    assert.equal(response.headers.get("X-Should-Retry"), "false")
     assert.deepEqual(calls, ["funded-models", "usage", "fill"])
   } finally {
     clearInterval(timer)
