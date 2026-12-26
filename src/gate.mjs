@@ -24,6 +24,14 @@ export const REASONS = {
   settling: "赞助卡片刚显示，还没到计数时间",
 }
 
+// 浮窗只回报类别，不含其他窗口的名称。
+const HIDDEN = {
+  minimized: "赞助浮窗被最小化了",
+  covered: "赞助浮窗被其他窗口挡住了",
+  space: "赞助浮窗在另一个桌面",
+  locked: "屏幕已锁定",
+}
+
 export function createGate({ placements, onImpression = () => {}, rules = {}, now = Date.now } = {}) {
   const R = { ...RULES, ...rules }
   if (!placements?.length) throw new Error("没有可显示的赞助卡片")
@@ -84,6 +92,7 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
   const stats = { impressions: 0, admitted: 0, held: 0 }
   const reported = new Map()
   let loginState = "login", resultState, model, requestId = 0, retryAt = 0, thinkingSince = 0
+  let queued = false, switched
   // 心跳和可见时长不受系统校时影响，绝对过期时间仍使用服务端时间戳。
   const elapsed = now === Date.now ? () => performance.now() : now
   const heartbeatMs = 250
@@ -111,11 +120,11 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       }
     }).catch((error) => { item.failed = error })
   }
-  function beat({ viewer, active: shown, visible, cardId, width, height, action, sdk }) {
+  function beat({ viewer, active: shown, visible, cardId, width, height, action, sdk, why }) {
     const at = elapsed()
     if (active() && panel.viewer !== viewer) return
     const continuous = active() && panel.viewer === viewer
-    panel = { at, viewer, active: shown === true && width > 0 && height > 0, viewport: { viewportWidth: width, viewportHeight: height } }
+    panel = { at, viewer, why: shown === true ? undefined : HIDDEN[why], active: shown === true && width > 0 && height > 0, viewport: { viewportWidth: width, viewportHeight: height } }
     const item = current
     if (!item || item.failed || item.expiresAt <= now()) return
     const same = active() && cardId === item.card.id && (!item.sdk || item.viewer === viewer)
@@ -172,14 +181,15 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
     if (!resume) retryAt = 0
     busy = true
     requestId++
-    model = undefined
+    model = switched = undefined
+    queued = false
     resultState = resume ? "waitingSponsor" : undefined
     let item, refreshed = false
     try {
       if (!configured) throw sponsorError("config")
       const requirePanel = () => {
         signal?.throwIfAborted()
-        if (!active()) throw sponsorError(blocked(), port)
+        if (!active()) throw sponsorError(blocked(), port, panel?.why)
       }
       signal?.throwIfAborted()
       // 供应商设置会盖住侧栏。只唤起本机页面，收到真实可见心跳前不请求卡片。
@@ -200,11 +210,14 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       async function waitForRefresh() {
         current = item = undefined
         resultState = "waitingSponsor"
+        // 等待期间没有卡片可看，截图或切换窗口造成的短暂遮挡不算失败。
+        // 窗口被关闭、心跳中断较久时才停止。新卡片仍须重新满足可见要求。
         while (retryAt > now()) {
-          requirePanel()
+          signal?.throwIfAborted()
+          if (!panel || elapsed() - panel.at > 15_000) throw sponsorError("closed", port)
           await new Promise((resolve) => setTimeout(resolve, Math.min(200, retryAt - now())))
         }
-        requirePanel()
+        await waitForPanel(15_000)
         resultState = undefined
         retryAt = 0
         refreshed = true
@@ -233,9 +246,9 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
         while (blocked()) {
           signal?.throwIfAborted()
           if (["sponsor_card_required", "rate_limit_error"].includes(item.failed?.type)) throw item.failed
-          if (item.failed || item.expiresAt <= now() || elapsed() >= end) throw sponsorError(blocked(), port)
+          if (item.failed || item.expiresAt <= now() || elapsed() >= end) throw sponsorError(blocked(), port, panel?.why)
           // 尚在加载时允许切回窗口。隐藏期间不计时，卡片已确认后仍须可见。
-          if (!active() && (item.confirmed || !launch)) throw sponsorError(blocked(), port)
+          if (!active() && (item.confirmed || !launch)) throw sponsorError(blocked(), port, panel?.why)
           if (active() && item.next) activate(item.next)
           await new Promise((resolve) => setTimeout(resolve, 40))
         }
@@ -254,11 +267,12 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       }
       const guard = () => {
         signal?.throwIfAborted()
-        if (current !== item || blocked()) throw sponsorError(blocked() || "hidden", port)
+        if (current !== item || blocked()) throw sponsorError(blocked() || "hidden", port, panel?.why)
       }
       resultState = "sending"
       const response = await send(item.receipt.conversationId, guard)
       resultState = "sent"
+      queued = false
       stats.admitted++
       return response
     } catch (error) {
@@ -276,6 +290,11 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       busy = false
     }
   }
+  // 只记录服务端明确给出的状态。换用其他模型时必须让用户看到。
+  function note({ queued: waiting, fallback } = {}) {
+    if (typeof waiting === "boolean") queued = waiting
+    if (fallback) switched = ["rate_limited", "region_unavailable"].includes(fallback) ? fallback : "other"
+  }
   // 响应头先到，正文可能几分钟后才来。上游不传思考内容，面板只能显示已等待多久。
   async function reply(work) {
     const id = requestId
@@ -292,8 +311,8 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
     }
   }
   return {
-    beat, blocked, run, reply,
-    progress: () => ({ busy, last: resultState, ...(resultState === "thinking" && { thinkingSince }), ...(retryAt > now() && { retryAt }) }),
+    beat, blocked, run, reply, note,
+    progress: () => ({ busy, last: resultState, ...(resultState === "thinking" && { thinkingSince }), ...(queued && { queued }), ...(switched && { switched }), ...(retryAt > now() && { retryAt }) }),
     setLoginState(value) {
       loginState = value
       if (value !== "ready") usage = model = undefined
@@ -301,17 +320,17 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
     setUsage(value) { usage = value },
     state(viewer) {
       const item = current?.expiresAt > now() && (!current.sdk || current.viewer === viewer) ? current : null
-      return { demo: false, heartbeatMs, loginState, model, resultState, thinkingSince, requestId, busy, retryAt, reason: blocked(), open: !blocked(), stats: { ...stats }, usage,
+      return { demo: false, heartbeatMs, loginState, model, resultState, thinkingSince, queued, switched, requestId, busy, retryAt, reason: blocked(), open: !blocked(), stats: { ...stats }, usage,
         card: item ? { ...item.card, sdk: item.sdk, filled: !!item.filled, rendered: !!item.rendered, counted: !!item.confirmed } : null }
     },
   }
 }
 
-function sponsorError(reason, port) {
+function sponsorError(reason, port, why) {
   const hint = port && ["focus", "closed"].includes(reason)
     ? `请让赞助浮窗可见，或在前台打开 Magpie 侧栏或 http://127.0.0.1:${port}/ 后重试。`
     : "请保持赞助卡片可见后重试。"
-  const error = new Error(`请求没有发出：${REASONS[reason]}。${hint}`)
+  const error = new Error(`请求没有发出：${(reason === "focus" && why) || REASONS[reason]}。${hint}`)
   const panelReason = ["closed", "focus"].includes(reason) ? "focusLost"
     : reason === "hidden" ? "hidden" : reason === "loading" ? "loadTimeout" : "failed"
   return Object.assign(error, { status: 403, type: "sponsor_card_required", panelReason })

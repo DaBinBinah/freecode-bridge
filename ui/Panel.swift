@@ -25,6 +25,15 @@ final class Panel: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
     var window: NSWindow!
     var view: WKWebView!
     var closing: Timer?
+    var lastContact = ProcessInfo.processInfo.systemUptime
+    // Say why the card cannot be seen, in one word. Other windows are never named.
+    func hiddenReason() -> String {
+        if window.isMiniaturized { return "minimized" }
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        if session?["CGSSessionScreenIsLocked"] as? Bool == true || session?[kCGSessionOnConsoleKey] as? Bool != true { return "locked" }
+        return window.isOnActiveSpace ? "covered" : "space"
+    }
+
     // Only the result leaves this process. Never capture pixels or send window metadata.
     func visible(_ values: [Double]) -> Bool {
         guard values.count == 6, values.allSatisfy({ $0.isFinite }),
@@ -73,7 +82,8 @@ final class Panel: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
                                replyHandler: @escaping (Any?, String?) -> Void) {
         guard message.frameInfo.isMainFrame, view.url == home,
               let values = message.body as? [Double] else { replyHandler(false, nil); return }
-        replyHandler(visible(values), nil)
+        lastContact = ProcessInfo.processInfo.systemUptime
+        if visible(values) { replyHandler(true, nil) } else { replyHandler(hiddenReason(), nil) }
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -94,11 +104,16 @@ final class Panel: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         window.delegate = self
         window.contentView = view
         window.level = .floating
-        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        // Requests can start in one Space and finish in another. Keep the card with the user.
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.orderFrontRegardless()
         view.load(URLRequest(url: home))
-        // A disconnected plugin cannot leave an orphan floating window.
-        Timer.scheduledTimer(withTimeInterval: 210, repeats: false) { _ in NSApp.terminate(nil) }
+        // A disconnected plugin cannot leave an orphan floating window. Back-to-back
+        // requests keep the page in contact, so an active card is never cut off.
+        Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            guard let self, ProcessInfo.processInfo.systemUptime - self.lastContact > 210 else { return }
+            NSApp.terminate(nil)
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -109,8 +124,12 @@ final class Panel: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame, view.url == home, let state = message.body as? String else { return }
+        lastContact = ProcessInfo.processInfo.systemUptime
         if state == "active" {
             closing?.invalidate()
+            // Restore and raise the card without taking keyboard focus.
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.orderFrontRegardless()
         } else if state == "done" {
             closing?.invalidate()
             closing = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { _ in NSApp.terminate(nil) }

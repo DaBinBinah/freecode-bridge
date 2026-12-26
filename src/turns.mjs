@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { ServiceError } from "./auth.mjs"
+import { ServiceError } from "./errors.mjs"
 
 // 宿主会把 chat.headers 带到 loader.fetch。只传本进程生成的临时标识。
 // 不使用首条提示词匹配会话，同样的开场白可能来自不同项目。
@@ -32,18 +32,19 @@ export function createSessions(now = Date.now) {
 }
 
 // 每个面板只绑定一个账号。排队期间不申请赞助，也不占用上游请求。
-export function createTurnQueue({ waitMs = 90_000, maxWaiting = 8 } = {}) {
+// 复杂回复可能要几分钟，等待时间太短会让后面的请求白白失败。
+export function createTurnQueue({ limit = 1, waitMs = 300_000, maxWaiting = 8 } = {}) {
   const waiting = new Set()
-  let active = false
+  let active = 0
   function release() {
     const next = waiting.values().next().value
     if (next) next()
-    else active = false
+    else active--
   }
   function acquire(signal) {
     signal?.throwIfAborted()
-    if (!active) {
-      active = true
+    if (active < limit) {
+      active++
       return
     }
     if (waiting.size >= maxWaiting) throw new ServiceError("本机等待请求过多，请稍后重试", 429, "rate_limit_error")

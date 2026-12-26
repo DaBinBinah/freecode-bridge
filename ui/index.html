@@ -48,7 +48,7 @@
 </head>
 <body>
 <main>
-  <header><h1><img src="__PROVIDER_ICON__" alt="" width="32" height="32">Freecode Bridge</h1><p class="note" id="note"></p><strong id="model" hidden></strong></header>
+  <header><h1><img src="__PROVIDER_ICON__" alt="" width="32" height="32">Freecode Bridge</h1><p class="note" id="note"></p><strong id="model" hidden></strong><p class="note" id="switched" hidden></p></header>
   <div class="status" id="status" role="status"></div>
   <button id="resume" class="cta" type="button" hidden></button>
   <section class="sponsor" id="card" hidden>
@@ -87,6 +87,8 @@
       live: "使用你自己的 freecode 账号。赞助匹配可能使用部分请求文本。",
       terms: "服务条款", privacy: "隐私政策", choices: "管理数据授权", ad: "赞助", visit: "了解更多",
       sending: "展示已确认，正在等待模型响应…", sent: "模型已响应。",
+      queued: "展示已确认，freecode 正在排队，请稍候…",
+      switched: { region_unavailable: "在当前地区不可用", rate_limited: "当前请求过多", other: "暂时不可用" },
       thinking: "模型正在思考…", empty: "模型没有写出正文。请查看调用工具中的提示。",
       device: "freecode 要求验证设备。请在登录时查看设备授权选项。",
       rejected: "赞助展示已确认，模型请求失败。请查看调用工具中的错误提示。", stopped: "请求已停止。请查看调用工具中的错误提示。",
@@ -94,6 +96,8 @@
       resume: "点击此处，让窗口回到前台", noFill: "freecode 暂时没有可展示的赞助卡片，请稍后再试。",
       unsupported: "此卡片需要专用组件，请在 freecode 官方客户端使用。",
       quota: "额度不足或请求过于频繁，请稍后再试。", loadTimeout: "赞助卡片加载超时，请检查网络后重试。",
+      why: { minimized: "赞助浮窗被最小化了，请恢复窗口。", covered: "赞助浮窗被其他窗口挡住了，请让至少一半卡片露出。",
+        space: "赞助浮窗在另一个桌面，请切换过去。", locked: "屏幕已锁定，解锁后再试。" },
       covered: "请让赞助窗口露出，至少一半卡片可见即可，无需点击。",
       idle: "面板已就绪，发送请求后加载赞助卡片", focus: "请点击面板，让浏览器或侧栏保持在前台",
       loading: "正在读取额度和赞助卡片…", failed: "赞助展示未获确认，请重试", expired: "卡片已过期，下一次请求将重新加载",
@@ -109,6 +113,8 @@
       live: "Use your own freecode account. Sponsor matching may use part of your prompt.",
       terms: "Terms", privacy: "Privacy", choices: "Data preferences", ad: "Sponsored", visit: "Learn more",
       sending: "Impression confirmed. Waiting for the model…", sent: "The model responded.",
+      queued: "Impression confirmed. Waiting in the freecode queue…",
+      switched: { region_unavailable: "is not available in your region", rate_limited: "is over its request limit", other: "is unavailable" },
       thinking: "The model is thinking…", empty: "The model wrote no answer. Check the message in your chat.",
       device: "Device verification required. Check the device options when signing in.",
       rejected: "Impression confirmed. Model request failed. Check the error in your chat.", stopped: "Request stopped. Check the error in your chat.",
@@ -116,6 +122,8 @@
       resume: "Click here to focus this panel", noFill: "No sponsor card available. Please try again later.",
       unsupported: "This card requires the official freecode app.",
       quota: "Quota or request limit reached. Try again later.", loadTimeout: "Sponsor card timed out. Check your connection and retry.",
+      why: { minimized: "This panel is minimized. Restore it.", covered: "Another window covers this panel. Keep at least half of the card visible.",
+        space: "This panel is on another desktop.", locked: "The screen is locked." },
       covered: "Keep at least half of the card visible. You can work in another app.",
       idle: "Ready. Send a request to load a sponsor card.", focus: "Click inside this panel and keep it in the foreground.",
       loading: "Loading usage and sponsor card…", failed: "Impression not confirmed. Please retry.", expired: "Card expired. Send a new request.",
@@ -139,12 +147,13 @@
   const viewer = crypto.randomUUID()
   let cardId = "", live = false, every = 1000, timer, busy = false, again = false
   let native, controller, sdk
+  let covered = "" // 浮窗说明的不可见原因，只有类别，不含其他窗口的信息
   let inView = false, observer, clicked = false, usageKey, mediaError = false
   const probe = window.webkit?.messageHandlers?.sponsorVisible
   const active = () => document.visibilityState === "visible" && (!live || !!probe || document.hasFocus())
   async function onScreen(seen) {
-    if (!active()) return false
-    if (!probe) return document.hasFocus()
+    covered = ""
+    if (!probe) return active() && document.hasFocus()
     // WKWebView knows the page viewport. Only macOS can check overlapping windows.
     const bounds = () => {
       const r = seen && (native || $("card")).getBoundingClientRect()
@@ -153,7 +162,12 @@
     }
     const before = bounds()
     try {
-      if (await probe.postMessage(before) !== true || !active()) return false
+      const answer = await probe.postMessage(before)
+      if (answer !== true) {
+        covered = typeof answer === "string" ? answer : ""
+        return false
+      }
+      if (!active()) return false
       return bounds().every((v, i) => v === before[i])
     } catch { return false }
   }
@@ -263,7 +277,7 @@
     clearTimeout(timer)
     try {
       const shown = await onScreen(seen)
-      const body = { viewer, cardId, sdk, visible: seen && !interrupted && visible() && (!live || shown), active: shown, width: innerWidth, height: innerHeight, action: clicked }
+      const body = { viewer, cardId, sdk, visible: seen && !interrupted && visible() && (!live || shown), active: shown, why: covered || undefined, width: innerWidth, height: innerHeight, action: clicked }
       clicked = interrupted = false
       const res = await fetch("api/beat", {
         method: "POST", credentials: "omit", keepalive: true,
@@ -274,7 +288,8 @@
       if (!res.ok) throw Error()
       const s = await res.json()
       lostSince = undefined
-      const state = s.requestId + "/" + s.busy
+      // 新卡片到来时也通知浮窗回到最前，不抢键盘焦点。
+      const state = [s.requestId, s.busy, s.card?.id].join("/")
       if (s.requestId && state !== windowState) {
         windowState = state
         window.webkit?.messageHandlers?.sponsorWindow?.postMessage(s.busy ? "active" : "done")
@@ -285,6 +300,14 @@
       $("note").textContent = live ? words.live : words.note
       $("model").hidden = !s.model
       $("model").textContent = s.model ? s.model.name + " · " + s.model.id : ""
+      // 服务端换了模型时如实说明，不让用户以为仍是自己选的那一个。
+      $("switched").hidden = !s.switched
+      if (s.switched) {
+        const name = s.model?.name || ""
+        const why = words.switched[s.switched] || words.switched.other
+        $("switched").textContent = lang === "zh" ? `${name} ${why}，本次由 freecode 的备用模型回答。`
+          : `${name} ${why}. Freecode answered with its fallback model.`
+      }
       $("resume").hidden = !!probe || !live || !s.busy || document.hasFocus()
       quota(s.usage)
       if ((s.card?.id || "") !== cardId) render(s.card)
@@ -299,8 +322,10 @@
       const reason = !live || shown ? (s.open ? "open" : s.reason) : "focus"
       const hint = reason !== "focus" ? reason : !s.busy ? "idle" : probe ? "covered" : "focus"
       const status = mediaError ? "media" : loginHint || s.resultState || hint
-      show(status === "limited" ? "quota" : status === "waitingSponsor" ? "loading" : status, ["sent", "thinking", "open"].includes(status))
-      if (status === "thinking" && s.thinkingSince) {
+      const why = ["covered", "focusLost"].includes(status) && words.why[covered]
+      show(status === "limited" ? "quota" : status === "waitingSponsor" ? "loading" : status === "sending" && s.queued ? "queued" : status, ["sent", "thinking", "open"].includes(status))
+      if (why) $("status").textContent = why
+      else if (status === "thinking" && s.thinkingSince) {
         const seconds = Math.max(0, Math.floor((Date.now() - s.thinkingSince) / 1000))
         $("status").textContent = lang === "zh"
           ? `模型正在思考，已用 ${seconds} 秒。复杂任务可能需要几分钟。`

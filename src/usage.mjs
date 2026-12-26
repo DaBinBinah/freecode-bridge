@@ -1,4 +1,4 @@
-import { ServiceError } from "./auth.mjs"
+import { ServiceError } from "./errors.mjs"
 
 function meter(name, pool) {
   const ratio = pool?.usedRatio

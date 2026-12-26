@@ -1,6 +1,14 @@
 export const jsonError = (status, message, type = "invalid_request_error", headers = {}) =>
   new Response(JSON.stringify({ error: { message, type } }), { status, headers: { "content-type": "application/json", ...headers } })
 
+const contains = (content, test) => Array.isArray(content) && content.some((part) => test(part) || contains(part?.content, test))
+export const hasImage = (content) => contains(content, (part) => part?.type === "image")
+
+// 图片只接受 Messages 格式。文件、音频和视频还没有确认过，继续拦下。
+export const hasUnsupportedMedia = (content) => contains(content, (part) => part?.type === "image"
+  ? !(part.source?.type === "base64" ? part.source.data && part.source.media_type : part.source?.url)
+  : ["image_url", "input_image", "document", "audio", "video"].includes(part?.type))
+
 // freecode 会给每个请求加上编程助手设定。普通聊天没有工具，模型却以为自己有工作区，
 // 会反复盘算读写文件，直到用完输出预算，或者去调用不存在的工具。
 // 上游不接受关闭思考的参数，只能在没有工具时如实说明。带工具的请求保持原样。

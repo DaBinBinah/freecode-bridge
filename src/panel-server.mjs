@@ -146,7 +146,7 @@ export function createPanelServer({ gate, port, onError = () => {} }) {
       }
       const dimension = (v) => Number.isInteger(v) && v > 0 && v <= 32768 ? v : 0
       const viewer = String(body?.viewer ?? "").slice(0, 40)
-      const trackers = gate.beat({ cardId: body?.cardId, visible: body?.visible, viewer, sdk: body?.sdk,
+      const trackers = gate.beat({ cardId: body?.cardId, visible: body?.visible, viewer, sdk: body?.sdk, why: body?.why,
         active: body?.active, width: dimension(body?.width), height: dimension(body?.height), action: body?.action === true })
       return send(200, { ...gate.state(viewer), trackers })
     } catch (e) {

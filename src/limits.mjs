@@ -1,15 +1,27 @@
-import { ServiceError } from "./auth.mjs"
+import { ServiceError } from "./errors.mjs"
 
 function tokens(value) {
   if (typeof value === "string" && /^\d+$/.test(value)) value = Number(value)
   return Number.isSafeInteger(value) && value > 0 ? value : undefined
 }
 
+const isFlash = (model) => [model.label, model.name, model.id].some((name) =>
+  typeof name === "string" && /^deepseek[ -]v?4\.1[ -]flash[ -]12-?14$/i.test(name.trim()))
+
+const isEmber = (model) => [model.label, model.name, model.id].some((name) => typeof name === "string" && /^muse[ -]ember\b/i.test(name.trim()))
+
+// 目录没有标明时，只对实测能看图的模型开放图片。其余模型由宿主按纯文本处理。
+export function acceptsImages(model) {
+  const listed = model.vision ?? model.supportsImages ?? model.attachment
+  if (typeof listed === "boolean") return listed
+  const input = model.modalities?.input ?? model.inputModalities
+  return Array.isArray(input) ? input.includes("image") : isFlash(model) || isEmber(model)
+}
+
 // "free" is a rotating alias. Only use model-specific hints for a recognized release.
 // The published model window is an estimate for freecode, not an entitlement.
 export function modelLimits(model, options = {}) {
-  const flash = [model.label, model.name, model.id].some((name) =>
-    typeof name === "string" && /^deepseek[ -]v?4\.1[ -]flash[ -]12-?14$/i.test(name.trim()))
+  const flash = isFlash(model)
   const context = tokens(model.contextWindow) ?? tokens(model.context_window) ??
     tokens(model.context_length) ?? tokens(model.limit?.context) ??
     tokens(options.contextWindow) ?? (flash ? 1_000_000 : undefined)

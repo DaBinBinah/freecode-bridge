@@ -571,6 +571,38 @@ test("流式请求等待缺卡倒计时，重新核对额度，收到新的有�
   assert.equal(gate.state().retryAt, 0)
 })
 
+test("等待补卡时短暂遮挡不会作废请求，重新可见之前不申请卡片也不计展示", async () => {
+  let t = Date.now(), fills = 0, sends = 0
+  const gate = createLiveGate({ configured: true, now: () => t })
+  pulse(gate)
+  const pending = gate.run({
+    waitForSponsor: true, prepare() {}, send() { sends++ },
+    async load() {
+      if (++fills === 1) throw noFill("30")
+      return { receipt: { impressionToken: "after-cover" }, expiresAt: t + 9000, card: {}, async report() {} }
+    },
+  })
+  await eventually(() => gate.progress().last === "waitingSponsor")
+  pulse(gate, { active: false, visible: false })
+  await new Promise((resolve) => setTimeout(resolve, 220))
+  assert.equal(gate.progress().busy, true)
+  t += 30_000
+  pulse(gate, { active: false, visible: false })
+  await new Promise((resolve) => setTimeout(resolve, 220))
+  assert.deepEqual([fills, sends], [1, 0])
+  pulse(gate)
+  await eventually(() => gate.state().card)
+  assert.equal(gate.state().stats.impressions, 0)
+  for (let i = 0; i < 3; i++) {
+    pulse(gate)
+    await tick()
+    t += 500
+  }
+  pulse(gate)
+  await pending
+  assert.deepEqual([fills, sends, gate.state().stats.impressions], [2, 1, 1])
+})
+
 test("无填充的 SDK 收到等待提示时清除旧卡，第二次无卡后立即停止", async () => {
   let t = Date.now(), fills = 0
   const gate = createLiveGate({ configured: true, now: () => t })
@@ -595,8 +627,8 @@ test("无填充的 SDK 收到等待提示时清除旧卡，第二次无卡后立
   assert.equal(gate.state().stats.impressions, 0)
 })
 
-test("缺卡时取消或失去可见心跳，保留冷却且不再申请卡片", async () => {
-  for (const mode of ["cancel", "hidden", "stale"]) {
+test("缺卡时取消或关闭面板，保留冷却且不再申请卡片", async () => {
+  for (const mode of ["cancel", "stale"]) {
     let t = Date.now(), fills = 0
     const gate = createLiveGate({ configured: true, now: () => t })
     const controller = new AbortController()
@@ -606,8 +638,7 @@ test("缺卡时取消或失去可见心跳，保留冷却且不再申请卡片",
     const pending = gate.run(opts)
     await eventually(() => gate.progress().last === "waitingSponsor")
     if (mode === "cancel") controller.abort()
-    if (mode === "hidden") pulse(gate, { active: false })
-    if (mode === "stale") t += 5000
+    if (mode === "stale") t += 16_000
     await assert.rejects(pending, mode === "cancel" ? { name: "AbortError" } : /可见|未连接/)
     assert.equal(gate.progress().busy, false)
     await assert.rejects(gate.run({ ...opts, waitForSponsor: false, signal: undefined }), /秒后重试/)

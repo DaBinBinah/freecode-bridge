@@ -1,8 +1,8 @@
 import { checkedStream } from "./reply.mjs"
 import { createSessions, createTurnQueue } from "./turns.mjs"
 import { createBackend } from "./backend/index.mjs"
-import { ServiceError } from "./auth.mjs"
-import { collect, jsonError, replyDirectly } from "./chat.mjs"
+import { ServiceError } from "./errors.mjs"
+import { collect, hasUnsupportedMedia, jsonError, replyDirectly } from "./chat.mjs"
 import { createGate, createLiveGate, REASONS } from "./gate.mjs"
 import { BASE_URL, CHAT, DEFAULT_BACKEND, DEFAULT_CLIENT_ID, DEFAULT_PORT, MAX_CONCURRENCY, PROVIDER_ICON, PROVIDER_ID, PROVIDER_NAME } from "./manifest.mjs"
 import { createPanelLauncher, createPanelServer } from "./panel-server.mjs"
@@ -15,7 +15,9 @@ function openDesk(port, backend, clientId) {
   if (!desks.has(port)) {
     const gate = backend.kind === "freecode" ? createLiveGate({ configured: !!clientId }) : createGate({ placements: backend.placements(), onImpression: backend.impression })
     const panel = createPanelServer({ gate, port, onError: (e) => console.error(`freecode-bridge: ${e.message}`) })
-    desks.set(port, { kind: backend.kind, gate, panel, clientId, launch: createPanelLauncher(), sessions: createSessions(), runTurn: createTurnQueue() })
+    desks.set(port, { kind: backend.kind, gate, panel, clientId, launch: createPanelLauncher(), sessions: createSessions(),
+      // 回复可以同时生成，赞助卡片仍逐条展示并单独确认。
+      runTurn: createTurnQueue({ limit: MAX_CONCURRENCY }), showSponsor: createTurnQueue() })
   }
   const desk = desks.get(port)
   if (desk.kind !== backend.kind || desk.clientId !== clientId) throw new Error("面板配置已改变，请重新启动 Magpie 插件宿主")
@@ -31,12 +33,13 @@ const ANTHROPIC = "@ai-sdk/anthropic"
 
 function modelMap(list, live, previous = {}) {
   return Object.fromEntries(list.map((m) => {
-    const input = { text: true, image: false, audio: false, video: false, pdf: false }
-    const model = { ...previous[m.id], id: m.id, name: m.name, attachment: false, reasoning: false, temperature: true,
+    const output = { text: true, image: false, audio: false, video: false, pdf: false }
+    const input = { ...output, image: m.image === true }
+    const model = { ...previous[m.id], id: m.id, name: m.name, attachment: input.image, reasoning: false, temperature: true,
       tool_call: m.tools !== false, limit: { context: m.context || 0, output: m.output || 0 } }
     if (live) Object.assign(model, {
       providerID: PROVIDER_ID, status: "active", api: { id: m.id, url: BASE_URL, npm: ANTHROPIC },
-      capabilities: { temperature: true, toolcall: model.tool_call, attachment: false, reasoning: false, input, output: { ...input }, interleaved: false },
+      capabilities: { temperature: true, toolcall: model.tool_call, attachment: input.image, reasoning: false, input, output, interleaved: false },
       cost: { input: 0, output: 0, cache: { read: 0, write: 0 } }, options: {}, headers: {}, variants: {},
     })
     return [m.id, model]
@@ -44,10 +47,6 @@ function modelMap(list, live, previous = {}) {
 }
 
 const presentError = (e) => e instanceof ServiceError || e?.type === "sponsor_card_required" ? e.message : "freecode 请求失败，请检查登录和网络"
-function hasMedia(content) {
-  return Array.isArray(content) && content.some((part) =>
-    ["image", "image_url", "input_image", "document", "audio", "video"].includes(part?.type) || hasMedia(part?.content))
-}
 
 export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
   const port = Number.isInteger(options?.port) && options.port >= 0 && options.port < 65536 ? options.port : DEFAULT_PORT
@@ -95,7 +94,7 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
     auth: {
       provider: PROVIDER_ID,
       icon: PROVIDER_ICON,
-      maxConcurrency: live ? 1 : MAX_CONCURRENCY,
+      maxConcurrency: MAX_CONCURRENCY,
       methods: [{ type: "api", label: "演示登录（随便填，例如 demo）", labels: { en: "Demo sign-in (type anything, e.g. demo)" }, placeholder: "demo" }],
 
       ...liveHooks,
@@ -121,43 +120,56 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
             if (body.model.startsWith(PROVIDER_ID + "/")) body.model = body.model.slice(PROVIDER_ID.length + 1)
             if (live) {
               if (panel.problem() && !panel.address()) return jsonError(503, panel.problem(), "sponsor_card_required")
-              if (hasMedia(body.system) || body.messages.some((m) => hasMedia(m?.content))) return jsonError(400, "尚未确认此模型支持图片或文件，请使用文本")
+              if (hasUnsupportedMedia(body.system) || body.messages.some((m) => hasUnsupportedMedia(m?.content)))
+                return jsonError(400, "目前只支持文本和图片。请把文件内容粘贴成文字，或确认图片完整后重试")
               if (options.directReply !== false) replyDirectly(body)
+              async function relay(response) {
+                const stream = await gate.reply(checkedStream(response.body, body.max_tokens, signal))
+                return new Response(stream, { headers: response.headers })
+              }
+              async function ask() {
+                const stored = await getAuth()
+                if (!backend.auth.valid(stored) || initial.accountId !== stored.accountId || initial.installation !== stored.installation)
+                  throw new ServiceError("登录已更改，请重新选择账号", 401, "authentication_error")
+                bind(stored)
+                if (desk.verification?.installation === stored.installation && desk.verification.until > Date.now())
+                  throw desk.verification.error
+                const headers = init.headers ?? (input instanceof Request ? input.headers : undefined)
+                const conversation = desk.sessions.conversation(headers, stored)
+                let account
+                async function currentLogin() {
+                  const latest = await getAuth()
+                  if (!backend.auth.valid(latest) || latest.accountId !== stored.accountId || latest.installation !== stored.installation)
+                    throw new ServiceError("登录已更改，请重新发起请求", 403, "permission_error")
+                  return latest
+                }
+                return gate.run({
+                  waitForSponsor: body.stream === true,
+                  signal,
+                  port: panel.address()?.port,
+                  launch: options.autoOpenPanel === false ? undefined : desk.launch,
+                  async prepare() {
+                    account = await backend.auth.fresh(await currentLogin())
+                    return backend.prepare(account, body, signal)
+                  },
+                  load: (viewport, guard) => backend.placement(account, body, viewport, signal, guard, conversation.id),
+                  async send(conversationId, beforeSend) {
+                    await currentLogin()
+                    return backend.chat(body, { signal, account, conversationId, createdAt: conversation.createdAt, beforeSend, onProgress: gate.note })
+                  },
+                })
+              }
               try {
                 return await desk.runTurn(signal, async () => {
-                  const stored = await getAuth()
-                  if (!backend.auth.valid(stored) || initial.accountId !== stored.accountId || initial.installation !== stored.installation)
-                    throw new ServiceError("登录已更改，请重新选择账号", 401, "authentication_error")
-                  bind(stored)
-                  if (desk.verification?.installation === stored.installation && desk.verification.until > Date.now())
-                    throw desk.verification.error
-                  const headers = init.headers ?? (input instanceof Request ? input.headers : undefined)
-                  const conversation = desk.sessions.conversation(headers, stored)
-                  let account
-                  async function currentLogin() {
-                    const latest = await getAuth()
-                    if (!backend.auth.valid(latest) || latest.accountId !== stored.accountId || latest.installation !== stored.installation)
-                      throw new ServiceError("登录已更改，请重新发起请求", 403, "permission_error")
-                    return latest
-                  }
-                  const response = await gate.run({
-                    waitForSponsor: body.stream === true,
-                    signal,
-                    port: panel.address()?.port,
-                    launch: options.autoOpenPanel === false ? undefined : desk.launch,
-                    async prepare() {
-                      account = await backend.auth.fresh(await currentLogin())
-                      return backend.prepare(account, body, signal)
-                    },
-                    load: (viewport, guard) => backend.placement(account, body, viewport, signal, guard, conversation.id),
-                    async send(conversationId, beforeSend) {
-                      await currentLogin()
-                      return backend.chat(body, { signal, account, conversationId, createdAt: conversation.createdAt, beforeSend })
-                    },
+                  let reply
+                  // 模型接受请求后就轮到下一条展示赞助，不等整段回复生成完。
+                  await desk.showSponsor(signal, async () => {
+                    const response = await ask()
+                    reply = body.stream === true ? relay(response) : Promise.resolve(response)
+                    reply.catch(() => {}) // 错误由下面的 return 报告
+                    return {}
                   })
-                  if (body.stream !== true) return response
-                  const stream = await gate.reply(checkedStream(response.body, body.max_tokens, signal))
-                  return new Response(stream, { headers: response.headers })
+                  return reply
                 })
               } catch (e) {
                 if (e.code === "device_verification_required")

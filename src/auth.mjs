@@ -1,21 +1,17 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
 import { deviceHeader } from "./device.mjs"
+import { errorCode, explain, ServiceError } from "./errors.mjs"
 import { DEFAULT_CLIENT_ID, PLUGIN_VERSION, PROVIDER_ID } from "./manifest.mjs"
+import { unwrapProgress } from "./progress.mjs"
+
+export { ServiceError }
 
 const AUTH = "https://auth.freecode.sh"
 const API = "https://api.freecode.sh"
 const TOKEN = AUTH + "/api/auth/oauth2/token"
 export const LEAD = 120_000
 export const PRIVACY = "https://freecode.sh/account/settings#privacy-heading"
-
-export class ServiceError extends Error {
-  constructor(message, status = 502, type = "api_error", retryAfter) {
-    super(message)
-    Object.assign(this, { status, type, retryAfter })
-    if (status === 401) this.signIn = "expired"
-  }
-}
 
 const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url")
 const hash = (value) => createHash("sha256").update(value).digest("base64url")
@@ -50,19 +46,21 @@ function retrySeconds(header, data) {
 
 async function failure(res) {
   const data = await res.json().catch(() => null)
-  const code = data?.error?.code ?? data?.code ?? data?.error
+  const code = errorCode(data)
   if (code === "invalid_grant" || res.status === 401) return new ServiceError("freecode 登录已失效，请重新登录", 401, "authentication_error")
   if (code === "device_verification_required") {
     const error = new ServiceError("freecode 要求验证本机设备（device_verification_required）。请重新登录并自行选择是否允许设备验证。如仍失败，请使用官方客户端。", 403, "permission_error")
     error.code = code
     return error
   }
+  const reason = explain(res.status, code)
+  const wait = [402, 429].includes(res.status) ? retrySeconds(res.headers.get("retry-after"), data) : undefined
+  if (reason) return new ServiceError(`${reason}（HTTP ${res.status}${code ? `，${code}` : ""}）`, res.status, res.status === 429 ? "rate_limit_error" : "api_error", wait)
   if (res.status === 429 || res.status === 402) {
-    const wait = retrySeconds(res.headers.get("retry-after"), data)
     const message = res.status === 402 ? "freecode 额度不足。" : "freecode 暂时限制了请求。"
     return new ServiceError(message + (wait ? `请在 ${wait} 秒后重试。` : "请查看额度和重置时间。"), res.status, "rate_limit_error", wait)
   }
-  return new ServiceError(`freecode 拒绝了请求（HTTP ${res.status}）`, res.status)
+  return new ServiceError(`freecode 拒绝了请求（HTTP ${res.status}${code ? `，${code}` : ""}）`, res.status)
 }
 
 export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = globalThis.fetch, sleep = delay, verifyDevice, readDeviceId }) {
@@ -117,7 +115,7 @@ export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = g
       }
       options = { ...options, headers: { ...options.headers, "x-freecode-machine-identity": identity } }
     }
-    const res = await send(API + path, account, options)
+    const res = await unwrapProgress(await send(API + path, account, options), options.onProgress, options.signal)
     if (!res.ok) {
       const error = await failure(res)
       const step = { fill: "加载赞助卡片", messages: "模型对话", "funded-models": "读取模型", usage: "查询额度" }[new URL(API + path).pathname.split("/").at(-1)]
@@ -129,8 +127,9 @@ export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = g
 
   // An existing Magpie login can opt into verification without signing out.
   // Confirm that freecode sees the same account before requesting a placement.
-  async function verifySession(account, signal) {
-    if ((account.verifyDevice ?? verifyDevice) !== true || verifiedInstallation === account.installation) return
+  const sendsDevice = (account) => (account.verifyDevice ?? verifyDevice) === true
+  async function verifySession(account, signal, again = false) {
+    if (!sendsDevice(account) || (!again && verifiedInstallation === account.installation)) return
     const { user } = await request(account, "/api/auth/get-session", { signal })
     if (!user?.id || user.isAnonymous || user.id !== account.accountId)
       throw new ServiceError("设备验证的账号与当前登录不一致，已停止请求。", 403, "permission_error")
@@ -235,7 +234,7 @@ export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = g
       pendingSaves.set(a.refresh, saveOnce().finally(() => pendingSaves.delete(a.refresh)))
     return pendingSaves.get(a.refresh)
   }
-  return { valid, fresh, request, verifySession, hooks: {
+  return { valid, fresh, request, sendsDevice, verifySession, hooks: {
     single: true, rotating: true, refresh, refreshLead: LEAD,
     methods: [{ type: "oauth", label: "使用 freecode 浏览器登录", authorize, prompts: [{
       type: "select", key: "terms",

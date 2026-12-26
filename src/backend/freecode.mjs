@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto"
 import { createAuth, ServiceError } from "../auth.mjs"
 import { PLUGIN_VERSION } from "../manifest.mjs"
-import { applyBudget, modelLimits } from "../limits.mjs"
+import { hasImage } from "../chat.mjs"
+import { acceptsImages, applyBudget, modelLimits } from "../limits.mjs"
+import { PROGRESS_HEADER } from "../progress.mjs"
 import { checkedJSON } from "../reply.mjs"
 import { buildUsage } from "../usage.mjs"
 
 const WORKSPACE = "/api/workspace"
 const ADS = WORKSPACE + "/monetization/"
+// 表示客户端会告诉用户“模型已被服务端切换”。没有这个标记时目录不列出 Muse Ember。
+const FALLBACK_HEADER = { "x-freecode-ember-fallback-v1": "1" }
 const text = (s) => typeof s === "string" && s.trim()
 function link(value) {
   if (!value) return
@@ -57,12 +61,14 @@ function placement(data, conversationId, turnNumber) {
 }
 
 function isPrompt(m) {
-  return m?.role === "user" && (typeof m.content === "string" || m.content?.some?.((p) => p?.type === "text"))
+  return m?.role === "user" && (typeof m.content === "string" || m.content?.some?.((p) => p?.type === "text" || p?.type === "image"))
 }
 
 function currentRequest(body) {
   const content = body.messages.findLast(isPrompt)?.content
-  const prompt = typeof content === "string" ? content : content?.filter((p) => p.type === "text").map((p) => p.text).join("\n")
+  const typed = typeof content === "string" ? content : content?.filter((p) => p.type === "text").map((p) => p.text).join("\n")
+  // 图片本身不用于赞助匹配。只有图片没有文字时，如实说明这一点。
+  const prompt = typed?.trim() || !hasImage(content) ? typed : "[image]"
   if (!prompt?.trim()) throw new ServiceError("缺少用户文本，不能请求赞助卡片", 400, "invalid_request_error")
   return prompt.slice(0, 4000)
     .replace(/(?:Bearer\s+|sk-|gh[pousr]_|AKIA)[\w.\-+/=]{8,}/gi, "[REDACTED]")
@@ -73,7 +79,7 @@ export function createFreecodeBackend(options) {
   const auth = createAuth(options)
   const request = auth.request
   async function catalog(account, signal) {
-    const data = await request(account, WORKSPACE + "/funded-models?launches=1", { signal })
+    const data = await request(account, WORKSPACE + "/funded-models?launches=1", { signal, headers: FALLBACK_HEADER })
     if (!Array.isArray(data?.models)) throw new ServiceError("freecode 模型列表格式无效")
     // 模型列表和发送请求必须使用相同的可用性判断。
     return { ...data, models: data.models.filter((m) => text(m?.id) && m.enabled !== false && m.available !== false) }
@@ -85,7 +91,7 @@ export function createFreecodeBackend(options) {
       const data = await catalog(account, signal)
       return data.models.map((m) => {
         const { context, output } = modelLimits(m, options)
-        return { id: m.id, name: text(m.label) || text(m.name) || m.id, tools: m.tool_call !== false, context, output }
+        return { id: m.id, name: text(m.label) || text(m.name) || m.id, tools: m.tool_call !== false, image: acceptsImages(m), context, output }
       })
     },
     async usage(account, signal) {
@@ -97,6 +103,8 @@ export function createFreecodeBackend(options) {
       const model = data.models.find((m) => m?.id === body.model)
       if (!model) throw new ServiceError("当前账号没有这个 freecode 模型", 404, "model_not_found")
       if (model.tool_call === false && body.tools?.length) throw new ServiceError("此模型不支持工具调用", 400, "invalid_request_error")
+      if (!acceptsImages(model) && body.messages.some((m) => hasImage(m?.content)))
+        throw new ServiceError("尚未确认此模型支持图片，请改用文本或换一个模型", 400, "invalid_request_error")
       applyBudget(body, modelLimits(model, options))
       const quota = await usage(account, data, signal)
       return { model: { id: model.id, name: text(model.label) || text(model.name) || model.id }, card: quota.card, check: () => quota.check(body.model) }
@@ -135,12 +143,18 @@ export function createFreecodeBackend(options) {
       }
       return attach(data)
     },
-    async chat(body, { account, signal, beforeSend, conversationId, createdAt }) {
+    async chat(body, { account, signal, beforeSend, conversationId, createdAt, onProgress }) {
       const stream = body.stream === true
-      const res = await request(account, WORKSPACE + "/inference/v1/messages", {
-        body, stream, raw: true, signal, beforeSend, timeout: 600_000,
+      const send = () => request(account, WORKSPACE + "/inference/v1/messages", {
+        body, stream, raw: true, signal, beforeSend, onProgress, timeout: 600_000,
         headers: { "anthropic-version": "2023-06-01", "x-freecode-surface": "desktop", "x-freecode-conversation": conversationId,
-          "x-freecode-conversation-created-at": String(createdAt ?? Date.now()) },
+          "x-freecode-conversation-created-at": String(createdAt ?? Date.now()), ...FALLBACK_HEADER, ...(stream && PROGRESS_HEADER) },
+      })
+      const res = await send().catch(async (error) => {
+        // 设备登记会过期。用户已同意设备验证时，重新确认一次同一账号和真实设备，再发送这条还没被受理的请求。
+        if (error.code !== "device_verification_required" || !auth.sendsDevice(account)) throw error
+        await auth.verifySession(account, signal, true)
+        return send()
       })
       const type = stream ? "text/event-stream" : "application/json"
       if (res.status !== 200 || !res.headers.get("content-type")?.startsWith(type)) {

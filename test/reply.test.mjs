@@ -75,8 +75,8 @@ test("流式只含思考或空白时，在正常结束帧之前改报明确错�
   await assert.rejects(stream(start + end.split("\n\n")[0]), /输出预算/)
 })
 
-test("保留 UTF-8 分片、纯工具调用、已输出正文和上游原有错误", async () => {
-  for (const middle of [text, tool, event("error", { error: { message: "upstream" } }),
+test("保留 UTF-8 分片、纯工具调用、已输出正文和正文之后的上游错误", async () => {
+  for (const middle of [text, tool, text + event("error", { error: { message: "upstream" } }),
     event("content_block_start", { content_block: { type: "text", text: "first" } })]) {
     const raw = start + thinking + middle + end
     for (const size of [1, 29, Infinity]) assert.equal(await stream(raw, size), raw)

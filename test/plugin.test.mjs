@@ -23,7 +23,10 @@ function clocked(rules) {
 }
 
 const desks = () => globalThis[Symbol.for("freecode-bridge.desks")]
-after(() => Promise.all([...(desks()?.values() ?? [])].map((d) => d.panel.close())))
+after(async () => {
+  await Promise.all([...(desks()?.values() ?? [])].map((d) => d.panel.close()))
+  desks()?.clear() // Bun 在同一进程运行所有测试文件
+})
 
 // 端口 0 由系统分配，不会碰到正在用的端口
 async function open() {

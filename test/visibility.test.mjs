@@ -60,7 +60,10 @@ test("浮窗无需输入焦点，但必须核实卡片位置，隐藏、遮挡�
     assert.equal(beat.active, false)
     assert.equal(beat.visible, false)
   }
+  result = "minimized"
+  assert.equal((await ui.beat()).why, "minimized")
   result = true
+  assert.equal((await ui.beat()).why, undefined)
   ui.document.visibilityState = "hidden"
   assert.equal((await ui.beat()).visible, false)
   ui.document.visibilityState = "visible"
@@ -86,4 +89,17 @@ test("思考期间显示已用时间，空回复给出提示，不误报模型�
   ui.state.resultState = "sent"
   await ui.beat()
   assert.equal(text(), "模型已响应。")
+})
+
+test("排队时说明原因，服务端换用其他模型时如实告诉用户", async () => {
+  const ui = await panel()
+  const text = (id) => ui.nodes.get(id).textContent
+  Object.assign(ui.state, { resultState: "sending", queued: true, model: { id: "muse-ember", name: "Muse Ember 1.1" } })
+  await ui.beat()
+  assert.match(text("status"), /正在排队/)
+  assert.equal(ui.nodes.get("switched").hidden, true)
+  Object.assign(ui.state, { resultState: "sent", queued: false, switched: "region_unavailable" })
+  await ui.beat()
+  assert.equal(ui.nodes.get("switched").hidden, false)
+  assert.match(text("switched"), /Muse Ember 1\.1 在当前地区不可用，本次由 freecode 的备用模型回答/)
 })
