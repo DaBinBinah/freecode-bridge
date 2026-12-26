@@ -38,6 +38,9 @@ jobs:
         with:
           node-version: 22
       - run: npm ci --ignore-scripts
+      # 全新系统第一次打开 Edge 会弹出引导页并盖住赞助页面，日常使用的电脑没有这一步。
+      - if: matrix.name == '赞助页面'
+        run: reg add HKLM\SOFTWARE\Policies\Microsoft\Edge /v HideFirstRunExperience /t REG_DWORD /d 1 /f
       - run: ${{ matrix.run }}
       - uses: actions/upload-artifact@v7
         if: always() && matrix.name == '赞助页面'
