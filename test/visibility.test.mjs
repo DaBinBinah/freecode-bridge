@@ -6,7 +6,7 @@ import { runInNewContext } from "node:vm"
 const script = readFileSync(new URL("../ui/index.html", import.meta.url), "utf8").split("<script>")[1].split("</script>")[0]
 
 // Run the actual panel with a local mock DOM and no network or ad SDK.
-async function panel(probe) {
+async function panel(probe, { search = "?lang=zh&theme=light", window = {}, BroadcastChannel } = {}) {
   const nodes = new Map()
   let next, observe, last
   const state = { demo: false, stats: {}, reason: "focus", loginState: "ready" }
@@ -22,8 +22,8 @@ async function panel(probe) {
     },
   }
   runInNewContext(script, {
-    document, URLSearchParams, location: { search: "?lang=zh&theme=light" }, crypto: { randomUUID: () => "local" },
-    window: { addEventListener() {}, webkit: { messageHandlers: { sponsorVisible: probe } } },
+    document, URLSearchParams, location: { search }, BroadcastChannel, crypto: { randomUUID: () => "local" },
+    window: { ...window, addEventListener() {}, webkit: { messageHandlers: { sponsorVisible: probe } } },
     innerWidth: 400, innerHeight: 700,
     IntersectionObserver: class { constructor(fn) { observe = fn } observe() {} disconnect() {} },
     setTimeout(fn) { next = fn }, clearTimeout() {},
@@ -102,4 +102,22 @@ test("排队时说明原因，服务端换用其他模型时如实告诉用户",
   await ui.beat()
   assert.equal(ui.nodes.get("switched").hidden, false)
   assert.match(text("switched"), /Muse Ember 1\.1 在当前地区不可用，本次由 freecode 的备用模型回答/)
+})
+
+test("自动打开新页面后关闭旧的自动页面，保留手动打开的和正在使用的页面", async () => {
+  const channels = new Set()
+  class BroadcastChannel {
+    constructor(name) { this.name = name; channels.add(this) }
+    postMessage(data) { for (const c of channels) if (c !== this && c.name === this.name) c.onmessage?.({ data }) }
+  }
+  const closed = []
+  const open = (name, search) => panel(undefined, { search, BroadcastChannel, window: { close: () => closed.push(name) } })
+  await open("manual", "?lang=zh&theme=light")
+  await open("old", "?lang=zh&theme=light&auto=1")
+  const using = await open("using", "?lang=zh&theme=light&auto=1")
+  assert.deepEqual(closed, ["old"])
+  using.document.hasFocus = () => true
+  closed.length = 0
+  await open("new", "?lang=zh&theme=light&auto=1")
+  assert.deepEqual(closed, ["old"], "正在使用的页面不能被关闭")
 })

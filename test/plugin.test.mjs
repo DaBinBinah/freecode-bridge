@@ -266,7 +266,7 @@ test("自动打开只使用监听端口，短时间不会重复启动浏览器",
   assert.equal(open(14337), true)
   assert.equal(open(14337), false)
   assert.equal(calls.length, 1)
-  assert.equal(calls[0].args.at(-1), "http://127.0.0.1:14337/")
+  assert.equal(calls[0].args.at(-1), "http://127.0.0.1:14337/?auto=1")
   assert.equal(calls[0].options.shell, undefined)
   time += 60000
   assert.equal(open(14444), true)
@@ -292,5 +292,5 @@ test("macOS 面板只启动一次，编译失败时打开本机浏览器", async
   calls[1].child.emit("exit", 0)
   assert.ok(open(14337))
   calls[2].child.emit("exit", 1)
-  assert.deepEqual(calls[3].args, ["http://127.0.0.1:14337/"])
+  assert.deepEqual(calls[3].args, ["http://127.0.0.1:14337/?auto=1"])
 })

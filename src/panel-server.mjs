@@ -18,7 +18,8 @@ export function createPanelLauncher({ launch = spawn, now = Date.now, native = m
   let running = false
   const browser = (port) => {
     if (now() < next) return false
-    const url = `http://127.0.0.1:${port}/`
+    // 带上标记的页面在下一个页面自动打开后会自己关闭，避免标签页越开越多。
+    const url = `http://127.0.0.1:${port}/?auto=1`
     const command = process.platform === "darwin" ? ["/usr/bin/open", url]
       : process.platform === "win32" ? ["rundll32.exe", "url.dll,FileProtocolHandler", url]
       : process.platform === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) ? ["xdg-open", url] : null

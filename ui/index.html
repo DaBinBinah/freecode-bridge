@@ -360,6 +360,12 @@
       again = false
     }
   }
+  // 只处理插件自动打开的标签页。用户手动打开的页面和 Magpie 侧栏没有标记，不会被关闭。
+  if (query.has("auto") && typeof BroadcastChannel === "function") {
+    const tabs = new BroadcastChannel("freecode-bridge-tabs")
+    tabs.onmessage = () => { if (!document.hasFocus()) window.close() }
+    tabs.postMessage("opened")
+  }
   document.addEventListener("visibilitychange", beat)
   for (const event of ["focus", "blur", "resize", "pagehide"]) window.addEventListener(event, beat)
   show("closed", false)
