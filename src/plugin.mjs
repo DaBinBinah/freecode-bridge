@@ -46,6 +46,13 @@ function modelMap(list, live, previous = {}) {
   }))
 }
 
+// Magpie 测试模型，或后面还有其他供应商可用时，会带上这个标记，表示不必等待排队。
+// 约定的回答是 503、Retry-After 和含有 queued 的说明，测试结果会显示为“排队中”，不算失败。
+const HURRY = "x-magpie-fallback"
+const queuedReply = (model, seconds) => jsonError(503,
+  `${model} 正在排队（queued），本次没有发送。freecode 每次对话都要先展示一张赞助卡片，下一张约 ${seconds} 秒后才有。一次测试多个模型时只有一个能马上测到，其余的请稍后单独测试。`,
+  "overloaded_error", { "X-Magpie-Sign-In": "kept", "retry-after": String(seconds) })
+
 const presentError = (e) => e instanceof ServiceError || e?.type === "sponsor_card_required" ? e.message : "freecode 请求失败，请检查登录和网络"
 
 export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
@@ -117,6 +124,8 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
             const signal = init.signal ?? (input instanceof Request ? input.signal : undefined)
             if (!body?.model || typeof body.model !== "string" || !Array.isArray(body.messages) || body.messages.some((m) => !m?.role)) return jsonError(400, "需要提供模型和消息列表")
             signal?.throwIfAborted()
+            const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined))
+            const hurry = headers.get(HURRY) === "1"
             if (body.model.startsWith(PROVIDER_ID + "/")) body.model = body.model.slice(PROVIDER_ID.length + 1)
             if (live) {
               if (panel.problem() && !panel.address()) return jsonError(503, panel.problem(), "sponsor_card_required")
@@ -134,7 +143,6 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
                 bind(stored)
                 if (desk.verification?.installation === stored.installation && desk.verification.until > Date.now())
                   throw desk.verification.error
-                const headers = init.headers ?? (input instanceof Request ? input.headers : undefined)
                 const conversation = desk.sessions.conversation(headers, stored)
                 let account
                 async function currentLogin() {
@@ -144,7 +152,7 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
                   return latest
                 }
                 return gate.run({
-                  waitForSponsor: body.stream === true,
+                  waitForSponsor: body.stream === true && !hurry,
                   signal,
                   port: panel.address()?.port,
                   launch: options.autoOpenPanel === false ? undefined : desk.launch,
@@ -168,10 +176,19 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
                     reply = body.stream === true ? relay(response) : Promise.resolve(response)
                     reply.catch(() => {}) // 错误由下面的 return 报告
                     return {}
-                  })
+                  }, hurry)
                   return reply
-                })
-              } catch (e) {
+                }, hurry)
+              } catch (error) {
+                let e = error
+                if (hurry && (e.queued || (e.type === "sponsor_card_required" && e.retryAfter))) try {
+                  // 只有模型和额度确实可用才说在排队，不可用的照常报错。
+                  const account = await backend.auth.fresh(await getAuth())
+                  bind(account)
+                  const { model, check } = await backend.prepare(account, body, signal)
+                  check()
+                  return queuedReply(model.name, Number(e.retryAfter) || 60)
+                } catch (reason) { e = reason }
                 if (e.code === "device_verification_required")
                   desk.verification = { installation: initial.installation, until: Date.now() + 60000, error: e }
                 signal?.throwIfAborted()

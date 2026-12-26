@@ -41,12 +41,13 @@ export function createTurnQueue({ limit = 1, waitMs = 300_000, maxWaiting = 8 } 
     if (next) next()
     else active--
   }
-  function acquire(signal) {
+  function acquire(signal, hurry) {
     signal?.throwIfAborted()
     if (active < limit) {
       active++
       return
     }
+    if (hurry) throw Object.assign(new ServiceError("前面还有请求在处理", 429, "rate_limit_error"), { queued: true })
     if (waiting.size >= maxWaiting) throw new ServiceError("本机等待请求过多，请稍后重试", 429, "rate_limit_error")
     return new Promise((resolve, reject) => {
       function finish(error) {
@@ -63,8 +64,9 @@ export function createTurnQueue({ limit = 1, waitMs = 300_000, maxWaiting = 8 } 
     })
   }
 
-  return async function run(signal, send) {
-    await acquire(signal)
+  // hurry 表示调用方不想等，没有空位时立刻告知。
+  return async function run(signal, send, hurry = false) {
+    await acquire(signal, hurry)
     try {
       signal?.throwIfAborted()
       const response = await send()

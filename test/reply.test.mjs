@@ -40,8 +40,8 @@ test("目录优先，只有已知 Flash 版本才补全缺失的窗口与输出"
 })
 
 test("缺省输出、每次请求显式上限与用户指定上限独立生效", () => {
-  for (const [input, cap, expected] of [[undefined, 0, 32768], [128, 0, 128], [65000, 0, 65000],
-    [undefined, 65536, 65536], [65536, 32000, 32000], [400, 1024, 400]]) {
+  for (const [input, cap, expected] of [[undefined, 0, 32768], [128, 0, 2048], [3000, 0, 3000], [65000, 0, 65000],
+    [undefined, 65536, 65536], [65536, 32000, 32000], [400, 1024, 1024]]) {
     const body = { max_tokens: input }
     applyBudget(body, modelLimits(flash, { maxOutputTokens: cap }))
     assert.equal(body.max_tokens, expected)

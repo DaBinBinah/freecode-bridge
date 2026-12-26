@@ -37,13 +37,15 @@ export function modelLimits(model, options = {}) {
   }
 }
 
-// Preserve explicit budgets from the caller. Only a user-configured ceiling can
-// reduce them. Changing a model's suggested default must never inflate a small call.
+// freecode 的模型总会先思考，思考也计入输出，而且不能关闭。Magpie 测试模型只给 16 个 token，
+// 照发必然没有正文。额度太小时补足思考的空间，其余情况保留调用方的设置。用户自己设置的上限始终优先。
+export const THINKING_ROOM = 2048
 export function applyBudget(body, limits) {
   const requested = body.max_tokens
   if (requested != null && (!Number.isSafeInteger(requested) || requested < 1))
     throw new ServiceError("max_tokens 必须是正整数", 400, "invalid_request_error")
-  const value = requested == null ? limits.output : limits.cap ? Math.min(requested, limits.output) : requested
+  const wanted = requested == null ? limits.output : Math.max(requested, THINKING_ROOM)
+  const value = requested != null && limits.cap ? Math.min(wanted, limits.output) : wanted
   if (!value) return
   if (body.thinking?.type === "enabled" && body.thinking.budget_tokens >= value)
     throw new ServiceError("思考预算必须小于最大输出，请提高输出上限或降低思考预算。", 400, "invalid_request_error")

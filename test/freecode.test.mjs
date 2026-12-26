@@ -149,7 +149,7 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
     }] })
     if (op === "render") return new Response(null, { status: 204 })
     if (op === "impression") return fail ? json({ ok: false }) : json({ ok: true })
-    if (op === "messages" && body.max_tokens === 1)
+    if (op === "messages" && body.max_tokens === 3000)
       return new Response('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":1}}\n\n',
         { headers: { "content-type": "text/event-stream" } })
     if (op === "messages") return body.stream
@@ -221,7 +221,7 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
     assert.equal(bodies("messages")[0].system, undefined)
     assert.match(JSON.stringify(bodies("messages")[1].system), /no workspace, files or tools/)
     assert.doesNotMatch(JSON.stringify(bodies("fill")), /no workspace/)
-    const empty = await chat({ stream: true, max_tokens: 1 })
+    const empty = await chat({ stream: true, max_tokens: 3000 })
     assert.equal(empty.status, 422)
     assert.equal(empty.headers.get("X-Should-Retry"), "false")
     assert.equal(desk.gate.state().resultState, "empty")

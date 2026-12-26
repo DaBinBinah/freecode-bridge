@@ -1,6 +1,6 @@
 {
   "name": "freecode-bridge",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "author": "DaBin (https://x.com/yedabinbinah)",
   "description": "Magpie / OpenCode 供应商插件，用自己的 freecode 账号在 Cherry Studio、Claude Code 等工具中使用实时模型，支持看图、流式对话、工具调用、额度查询和独立赞助面板。",
   "type": "module",
