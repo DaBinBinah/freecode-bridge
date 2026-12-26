@@ -1,5 +1,6 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto"
 import { setTimeout as delay } from "node:timers/promises"
+import { deviceHeader } from "./device.mjs"
 import { DEFAULT_CLIENT_ID, PLUGIN_VERSION, PROVIDER_ID } from "./manifest.mjs"
 
 const AUTH = "https://auth.freecode.sh"
@@ -39,9 +40,13 @@ async function readJson(res) {
 
 async function failure(res) {
   const data = await res.json().catch(() => null)
-  const code = data?.error?.code ?? data?.error ?? data?.code
+  const code = data?.error?.code ?? data?.code ?? data?.error
   if (code === "invalid_grant" || res.status === 401) return new ServiceError("freecode 登录已失效，请重新登录", 401, "authentication_error")
-  if (code === "device_verification_required") return new ServiceError("freecode 要求验证此设备，请先在官方客户端完成验证", 403, "permission_error")
+  if (code === "device_verification_required") {
+    const error = new ServiceError("freecode 要求验证本机设备（device_verification_required）。请重新登录并自行选择是否允许设备验证。如仍失败，请使用官方客户端。", 403, "permission_error")
+    error.code = code
+    return error
+  }
   if (res.status === 429 || res.status === 402) {
     const after = res.headers.get("retry-after")
     const wait = /^\d+$/.test(after) ? after : undefined
@@ -50,7 +55,8 @@ async function failure(res) {
   return new ServiceError(`freecode 拒绝了请求（HTTP ${res.status}）`, res.status)
 }
 
-export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = globalThis.fetch, sleep = delay }) {
+export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = globalThis.fetch, sleep = delay, verifyDevice, readDeviceId }) {
+  let identity, verifiedInstallation
   const nonces = new Map()
   const renewals = new Map()
   const pendingSaves = new Map()
@@ -92,9 +98,33 @@ export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = g
   }
 
   async function request(account, path, options = {}) {
+    const useDevice = account.verifyDevice ?? verifyDevice
+    if (useDevice === true && (path === "/api/auth/get-session" || path === "/api/workspace/inference/v1/messages")) {
+      try {
+        identity ??= await deviceHeader(useDevice, readDeviceId)
+      } catch {
+        throw new ServiceError("无法读取本机设备标识，请检查系统权限或使用 freecode 官方客户端。", 403, "permission_error")
+      }
+      options = { ...options, headers: { ...options.headers, "x-freecode-machine-identity": identity } }
+    }
     const res = await send(API + path, account, options)
-    if (!res.ok) throw await failure(res)
+    if (!res.ok) {
+      const error = await failure(res)
+      const step = { fill: "加载赞助卡片", messages: "模型对话", "funded-models": "读取模型", usage: "查询额度" }[new URL(API + path).pathname.split("/").at(-1)]
+      if (step) error.message = step + "失败。" + error.message
+      throw error
+    }
     return options.raw ? res : readJson(res)
+  }
+
+  // An existing Magpie login can opt into verification without signing out.
+  // Confirm that freecode sees the same account before requesting a placement.
+  async function verifySession(account, signal) {
+    if ((account.verifyDevice ?? verifyDevice) !== true || verifiedInstallation === account.installation) return
+    const { user } = await request(account, "/api/auth/get-session", { signal })
+    if (!user?.id || user.isAnonymous || user.id !== account.accountId)
+      throw new ServiceError("设备验证的账号与当前登录不一致，已停止请求。", 403, "permission_error")
+    verifiedInstallation = account.installation
   }
 
   function tokens(data, previous) {
@@ -111,7 +141,7 @@ export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = g
     if (!clientId) throw new ServiceError("请配置 freecode 提供给此插件的 OAuth clientId。", 400)
     if (inputs?.terms !== "confirmed") throw new ServiceError("请先阅读并接受 freecode 条款，在官方账户设置中自行选择数据授权。", 400)
     const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ format: "jwk" })
-    const login = { dpopKey: key, installation: randomUUID(), clientId }
+    const login = { dpopKey: key, installation: randomUUID(), clientId, verifyDevice: inputs.device === "allow" }
     const res = await send(AUTH + "/api/auth/device/code", login, {
       signal, body: { client_id: clientId, resource: API, scope: "openid profile email offline_access freecode:inference" },
     })
@@ -195,12 +225,16 @@ export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = g
       pendingSaves.set(a.refresh, saveOnce().finally(() => pendingSaves.delete(a.refresh)))
     return pendingSaves.get(a.refresh)
   }
-  return { valid, fresh, request, hooks: {
+  return { valid, fresh, request, verifySession, hooks: {
     single: true, rotating: true, refresh, refreshLead: LEAD,
     methods: [{ type: "oauth", label: "使用 freecode 浏览器登录", authorize, prompts: [{
       type: "select", key: "terms",
       message: `非官方插件，使用 ${clientId} 进行设备授权。请阅读 https://freecode.sh/terms 和 https://freecode.sh/privacy 。请在 ${PRIVACY} 自行选择数据许可及广告分享。赞助匹配可能使用当前请求的部分文本。`,
       options: [{ label: "暂不授权，取消登录", value: "cancel" }, { label: "已接受条款并在官网选择数据选项，继续登录", value: "confirmed" }],
+    }, {
+      type: "select", key: "device",
+      message: "模型可能要求设备验证。是否读取本机一个设备标识（Mac 硬件 UUID、Windows MachineGuid 或 Linux machine-id）？只向 freecode 发送可关联此设备的稳定哈希，用于会话与对话验证。",
+      options: [{ label: "不发送，模型可能不可用", value: "deny" }, { label: "允许在本机计算并发送设备哈希", value: "allow" }],
     }] }],
   } }
 }

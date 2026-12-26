@@ -1,6 +1,6 @@
 {
   "name": "freecode-bridge",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "author": "DaBin (https://github.com/DaBinBinah)",
   "description": "Unofficial freecode provider for Magpie and OpenCode with browser sign-in, live account models, usage and visible sponsor cards.",
   "type": "module",
@@ -21,17 +21,17 @@
   ],
   "license": "MIT",
   "engines": {
-    "node": ">=20.3.0"
+    "node": ">=22"
   },
   "scripts": {
-    "check": "for f in *.mjs src/*.mjs src/backend/*.mjs page/*.js test/*.mjs; do node --check $f || exit 1; done",
+    "check": "for f in *.mjs src/*.mjs src/backend/*.mjs page/*.js ui/*.js test/*.mjs; do node --check $f || exit 1; done",
     "test": "node --test test/*.test.mjs"
   },
   "magpie": {
     "name": "Freecode Bridge",
     "summary": {
-      "zh": "非官方插件，账号风险自负。浏览器登录 freecode 后读取账号模型和额度。赞助卡片可见并确认展示后才发送对话。默认使用 freecode-cli 设备授权，生产对话尚未验证。",
-      "en": "Unofficial. Use at your own account risk. Browser sign-in via freecode-cli, live account models and usage. Chat requires a visible, confirmed sponsor card. Production chat is unverified."
+      "zh": "非官方插件，账号风险自负。浏览器登录 freecode 后读取账号模型和额度。赞助卡片可见并确认展示后才发送对话。桌面可自动打开赞助面板。模型可能另需设备验证，默认不发送设备摘要。",
+      "en": "Unofficial. Use at your own account risk. Browser sign-in via freecode-cli, live account models and usage. Chat requires a visible, confirmed sponsor card. Desktop panel opens automatically. Models may require optional device verification."
     },
     "page": {
       "title": "Freecode Bridge",
@@ -50,7 +50,8 @@
     "options": {
       "port": 14337,
       "backend": "freecode",
-      "clientId": ""
+      "clientId": "",
+      "autoOpenPanel": true
     },
     "maxConcurrency": 2,
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjMmY3ZDViIiBzdHJva2Utd2lkdGg9IjEuOCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cmVjdCB4PSIzIiB5PSI0IiB3aWR0aD0iMTgiIGhlaWdodD0iMTYiIHJ4PSI0Ii8+PHBhdGggZD0iTTggOS41IDUuOCAxMiA4IDE0LjVNMTYgOS41bDIuMiAyLjUtMi4yIDIuNU0xMyA4LjVsLTIgNyIvPjwvc3ZnPgo="
@@ -72,5 +73,8 @@
     "freecode-bridge",
     "anthropic",
     "openai"
-  ]
+  ],
+  "dependencies": {
+    "@velocityio/web-sdk": "0.13.1"
+  }
 }

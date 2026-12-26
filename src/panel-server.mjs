@@ -1,4 +1,6 @@
 // 面板的本机服务：只监听 127.0.0.1，只提供面板页面和卡片状态，不提供对话接口。
+import { spawn } from "node:child_process"
+import { PLUGIN_VERSION } from "./manifest.mjs"
 import { randomBytes, timingSafeEqual } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { createServer } from "node:http"
@@ -7,6 +9,26 @@ const PAGE = readFileSync(new URL("../ui/index.html", import.meta.url), "utf8")
 const LOOPBACK = /^(127\.0\.0\.1|localhost)(:\d+)?$/i
 const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i
 const RETRY_MS = 2000
+
+// 只由已登录的对话请求触发。地址取自本机监听端口，命令和参数均不接受对话输入。
+export function createPanelLauncher({ launch = spawn, now = Date.now } = {}) {
+  let next = 0
+  return (port) => {
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || now() < next) return false
+    const url = `http://127.0.0.1:${port}/`
+    const command = process.platform === "darwin" ? ["/usr/bin/open", url]
+      : process.platform === "win32" ? ["rundll32.exe", "url.dll,FileProtocolHandler", url]
+      : process.platform === "linux" && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) ? ["xdg-open", url] : null
+    if (!command || process.env.SSH_CONNECTION) return false
+    next = now() + 60000
+    try {
+      const child = launch(command[0], command.slice(1), { stdio: "ignore", windowsHide: true })
+      child.on("error", () => {}) // 启动失败时仍可手动打开，最终以页面心跳为准。
+      child.unref()
+      return true
+    } catch { return false }
+  }
+}
 
 export function createPanelServer({ gate, port, onError = () => {} }) {
   const token = randomBytes(24).toString("hex")
@@ -24,8 +46,14 @@ export function createPanelServer({ gate, port, onError = () => {} }) {
       const origin = req.headers.origin
       if (origin && origin !== "null" && !LOOPBACK_ORIGIN.test(origin)) return send(403, { error: "forbidden origin" })
 
-      if (req.method === "GET" && path === "/health") return send(200, { ok: true, name: "freecode-bridge", demo: gate.state().demo !== false })
+      if (req.method === "GET" && path === "/health") return send(200, { ok: true, name: "freecode-bridge", version: PLUGIN_VERSION, reason: gate.blocked(), demo: gate.state().demo !== false })
       if (req.method === "GET" && path === "/") return send(200, PAGE.replace("__UI_TOKEN__", token), "text/html; charset=utf-8")
+      if (req.method === "GET" && path === "/velocity.js") {
+        const file = new URL(import.meta.resolve("@velocityio/web-sdk"))
+        return send(200, readFileSync(file, "utf8"), "text/javascript; charset=utf-8")
+      }
+      if (req.method === "GET" && path === "/sponsor.js")
+        return send(200, readFileSync(new URL("../ui/sponsor.js", import.meta.url), "utf8"), "text/javascript; charset=utf-8")
       if (path !== "/api/beat") return send(404, { error: "not found" })
       if (req.method !== "POST") return send(405, { error: "method not allowed" })
       if (!allowed(req.headers["x-ui-token"])) return send(403, { error: "bad token" })
@@ -42,9 +70,10 @@ export function createPanelServer({ gate, port, onError = () => {} }) {
         return send(400, { error: "bad json" })
       }
       const dimension = (v) => Number.isInteger(v) && v > 0 && v <= 32768 ? v : 0
-      const trackers = gate.beat({ cardId: body?.cardId, visible: body?.visible, viewer: String(body?.viewer ?? "").slice(0, 40),
+      const viewer = String(body?.viewer ?? "").slice(0, 40)
+      const trackers = gate.beat({ cardId: body?.cardId, visible: body?.visible, viewer, sdk: body?.sdk,
         active: body?.active, width: dimension(body?.width), height: dimension(body?.height), action: body?.action === true })
-      return send(200, { ...gate.state(), trackers })
+      return send(200, { ...gate.state(viewer), trackers })
     } catch (e) {
       onError(e)
       if (!res.headersSent) send(500, { error: "internal" })

@@ -16,9 +16,28 @@ function link(value) {
 
 function placement(data, conversationId, turnNumber) {
   const c = data?.cards?.[0]
+  const sdk = data?.sdk
+  if (!c && !data?.indexOffer && sdk?.provider === "velocity") {
+    const { token, report, expiresAt, adUnitId, publisherKey, publisherUserId, siteUrl, context } = sdk
+    if (report?.placement !== "working" || report.stage !== "working_initial" ||
+        report.canonicalPlacementId !== "desktop-working" || !(Date.parse(expiresAt) > Date.now()) ||
+        ![token, report.cardId, report.requestId, adUnitId, publisherKey, publisherUserId, siteUrl, context?.prompt].every(text) ||
+        sdk.testMode !== false)
+      throw new ServiceError("Velocity 赞助位参数无效或为测试广告，已暂停请求", 403, "sponsor_card_required")
+    return {
+      receipt: { ...report, impressionToken: token, conversationId, turnNumber },
+      expiresAt: Date.parse(expiresAt), card: { provider: "velocity" },
+      sdk: { adUnitId, publisherKey, publisherUserId, siteUrl: link(siteUrl), prompt: context.prompt, aiResponse: context.aiResponse },
+    }
+  }
   if (data?.sdk || data?.indexOffer || c?.impreziaChat || (c?.kind && c.kind !== "sponsor") ||
       (c?.action && (c.action.type !== "open_url" || !c.action.url)) || data?.cards?.length > 1)
     throw new ServiceError("这张赞助卡片需要专用组件，请在 freecode 官方客户端使用", 403, "sponsor_card_required")
+  if (!c) {
+    const seconds = Math.ceil(data?.refreshAfterMs / 1000)
+    const wait = Number.isFinite(seconds) && seconds > 0 ? `请在 ${seconds} 秒后重试` : "请稍后重试"
+    throw new ServiceError(`freecode 暂未提供有效的赞助卡片。${wait}，无需重新登录。`, 403, "sponsor_card_required")
+  }
   if (!text(c?.id) || !text(c.title) || !text(c.impressionToken) || !(Date.parse(c.expiresAt) > Date.now()) ||
       c.placement !== "working" || c.stage !== "working_initial")
     throw new ServiceError("没有收到有效的 freecode 赞助卡片，请稍后重试", 403, "sponsor_card_required")
@@ -71,6 +90,7 @@ export function createFreecodeBackend(options) {
       return (await usage(account, await catalog(account, signal).catch(() => null), signal)).card
     },
     async prepare(account, body, signal) {
+      await auth.verifySession(account, signal)
       const data = await catalog(account, signal)
       const model = data.models.find((m) => m?.id === body.model)
       if (!model) throw new ServiceError("当前账号没有这个 freecode 模型", 404, "model_not_found")
@@ -82,22 +102,36 @@ export function createFreecodeBackend(options) {
       const conversationId = randomUUID()
       const turnNumber = body.messages.filter(isPrompt).length
       const data = await request(account, ADS + "fill", { signal, beforeSend, body: {
-        surface: "desktop", clientFamily: "magpie", clientVersion: PLUGIN_VERSION,
+        surface: "desktop", clientFamily: "desktop", clientVersion: PLUGIN_VERSION,
         placement: "working", stage: "working_initial", placementIds: ["desktop-working"],
         conversationId, turnNumber, turnId: randomUUID(),
         context: { currentRequest: currentRequest(body), aiResponse: "", chat: { deviceType: "desktop", ...viewport } },
       } })
-      const item = placement(data, conversationId, turnNumber)
-      return {
-        ...item,
-        async report(event) {
-          const gravityEvent = item.gravity && event !== "action" ? (event === "render" ? "visible" : "viewable") : undefined
-          const result = await request(account, ADS + (gravityEvent ? "impression" : event), {
-            timeout: 6000, body: { ...item.receipt, gravityEvent },
-          })
-          if (!result || typeof result !== "object" || Array.isArray(result) || result.ok === false || result.accepted === false || result.error) throw new ServiceError("freecode 没有确认赞助展示")
-        },
+      function attach(payload) {
+        const item = placement(payload, conversationId, turnNumber)
+        const write = async (event, extra) => {
+          const result = await request(account, ADS + event, { timeout: 6000, body: { ...item.receipt, ...extra } })
+          if (!result || typeof result !== "object" || Array.isArray(result) || result.ok === false ||
+              result.accepted === false || result.error) throw new ServiceError("freecode 没有确认赞助展示", 403, "sponsor_card_required")
+          return result
+        }
+        return {
+          ...item,
+          async outcome(outcome, reasonCode) {
+            const fallback = await write("sdk", { outcome, reasonCode })
+            if (outcome !== "filled") {
+              if (!fallback.cards?.length && !fallback.sdk && !fallback.indexOffer && outcome === "error")
+                throw new ServiceError("Velocity 赞助素材加载失败，请检查网络及浏览器的内容拦截设置。", 403, "sponsor_card_required")
+              return attach(fallback)
+            }
+          },
+          report(event) {
+            const gravityEvent = item.gravity && event !== "action" ? (event === "render" ? "visible" : "viewable") : undefined
+            return write(gravityEvent ? "impression" : event, { gravityEvent })
+          },
+        }
       }
+      return attach(data)
     },
     async chat(body, { account, signal, beforeSend, conversationId }) {
       const stream = body.stream === true

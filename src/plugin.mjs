@@ -3,7 +3,7 @@ import { ServiceError } from "./auth.mjs"
 import { collect, jsonError } from "./chat.mjs"
 import { createGate, createLiveGate, REASONS } from "./gate.mjs"
 import { BASE_URL, CHAT, DEFAULT_BACKEND, DEFAULT_CLIENT_ID, DEFAULT_PORT, MAX_CONCURRENCY, PROVIDER_ICON, PROVIDER_ID, PROVIDER_NAME } from "./manifest.mjs"
-import { createPanelServer } from "./panel-server.mjs"
+import { createPanelLauncher, createPanelServer } from "./panel-server.mjs"
 
 // 宿主可能多次调用插件函数：同一进程、同一端口只开一份面板和闸门。
 const DESKS = Symbol.for("freecode-bridge.desks")
@@ -13,7 +13,7 @@ function openDesk(port, backend, clientId) {
   if (!desks.has(port)) {
     const gate = backend.kind === "freecode" ? createLiveGate({ configured: !!clientId }) : createGate({ placements: backend.placements(), onImpression: backend.impression })
     const panel = createPanelServer({ gate, port, onError: (e) => console.error(`freecode-bridge: ${e.message}`) })
-    desks.set(port, { kind: backend.kind, gate, panel, clientId })
+    desks.set(port, { kind: backend.kind, gate, panel, clientId, launch: createPanelLauncher() })
   }
   const desk = desks.get(port)
   if (desk.kind !== backend.kind || desk.clientId !== clientId) throw new Error("面板配置已改变，请重新启动 Magpie 插件宿主")
@@ -52,7 +52,7 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
   const kind = options.backend ?? process.env.FREECODE_BRIDGE_BACKEND ?? DEFAULT_BACKEND
   const live = kind === "freecode"
   const clientId = live ? (options.clientId?.trim() || process.env.FREECODE_BRIDGE_CLIENT_ID?.trim() || DEFAULT_CLIENT_ID) : ""
-  const backend = createBackend(kind, { client, clientId })
+  const backend = createBackend(kind, { client, clientId, verifyDevice: options.verifyDevice })
   const desk = openDesk(port, backend, clientId)
   const { gate, panel } = desk
   // Magpie 可能把另一个账号作为重试目标。只有同一个账号可使用当前侧栏。
@@ -119,9 +119,13 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
                 if (!backend.auth.valid(stored) || initial.accountId !== stored.accountId)
                   throw new ServiceError("登录已更改，请重新选择账号", 401, "authentication_error")
                 bind(stored)
+                if (desk.verification?.installation === stored.installation && desk.verification.until > Date.now())
+                  throw desk.verification.error
                 let account
                 return await gate.run({
                   signal,
+                  port: panel.address()?.port,
+                  launch: options.autoOpenPanel === false ? undefined : desk.launch,
                   async prepare() {
                     account = await backend.auth.fresh(stored)
                     return backend.prepare(account, body, signal)
@@ -135,6 +139,8 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
                   },
                 })
               } catch (e) {
+                if (e.code === "device_verification_required")
+                  desk.verification = { installation: initial.installation, until: Date.now() + 60000, error: e }
                 signal?.throwIfAborted()
                 return jsonError(e.status || 502, presentError(e), e.type || "api_error", {
                   "X-Magpie-Sign-In": e.signIn || "kept", "X-Magpie-No-Retry": "true",

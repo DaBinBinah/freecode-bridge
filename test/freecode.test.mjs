@@ -143,7 +143,7 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
       : json({ type: "message", content: [tool], stop_reason: "tool_use" })
     throw Error(op)
   }
-  const plugin = await FreecodeBridgePlugin({}, { backend: "freecode", clientId: "test", port: 0 })
+  const plugin = await FreecodeBridgePlugin({}, { backend: "freecode", clientId: "test", port: 0, autoOpenPanel: false })
   const desks = globalThis[Symbol.for("freecode-bridge.desks")]
   const desk = desks.get(0)
   let timer
@@ -289,4 +289,136 @@ test("默认走设备登录，旧演示密钥不联网也不保留假模型，�
     await desk.panel.close()
     desks.delete(0)
   }
+})
+
+test("自动打开面板后等待真实心跳，取消或启动失败不能放行", async () => {
+  const gate = createLiveGate({ configured: true })
+  const ac = new AbortController()
+  const events = []
+  const opts = { port: 14200, signal: ac.signal, launch(port) { events.push(port); return true },
+    prepare() { events.push("prepare") } }
+  const attempt = gate.run(opts)
+  await tick()
+  assert.deepEqual(events, [14200])
+  await assert.rejects(gate.run(opts), /上一条/)
+  ac.abort()
+  await assert.rejects(attempt, { name: "AbortError" })
+  assert.deepEqual(events, [14200])
+  const timeout = createLiveGate({ configured: true, now: (() => { let i = 0; return () => i += 11000 })() })
+  await assert.rejects(timeout.run({ ...opts, signal: undefined, launch: () => false }), /127\.0\.0\.1:14200/)
+  assert.equal(timeout.state().stats.impressions, 0)
+})
+
+test("Velocity 只交给前台页面，SDK 和真实可见时长均达标后才上报一次", async () => {
+  let time = Date.now()
+  const gate = createLiveGate({ configured: true, now: () => time })
+  const sent = []
+  const account = authOf()
+  const report = { cardId: "card", placement: "working", stage: "working_initial", canonicalPlacementId: "desktop-working", requestId: "req" }
+  const backend = createBackend("freecode", { fetchImpl: async (url, init) => {
+    const op = url.split("/").at(-1)
+    const body = JSON.parse(init.body)
+    sent.push(op)
+    if (op === "fill") {
+      assert.equal(body.clientFamily, "desktop")
+      return json({ cards: [], sdk: { provider: "velocity", report, token: "private-receipt", testMode: false,
+        publisherKey: "publisher", publisherUserId: "publisher-user", adUnitId: "unit", siteUrl: "https://freecode.sh/",
+        expiresAt: new Date(time + 30000).toISOString(), context: { prompt: "prompt" } } })
+    }
+    assert.equal(body.impressionToken, "private-receipt")
+    if (op === "sdk") assert.equal(body.outcome, "filled")
+    return json({ ok: true })
+  } })
+  const pending = gate.run({
+    launch() { pulse(gate); return true }, prepare() {},
+    load: () => backend.placement(account, { messages: [{ role: "user", content: "hello" }] }, {}),
+    send(id, guard) { guard(); sent.push("send") },
+  })
+  await tick()
+  const card = gate.state("a").card
+  assert.equal(card.sdk.prompt, "prompt")
+  assert.equal(gate.state("other").card, null)
+  assert.doesNotMatch(JSON.stringify(card), /private-receipt/)
+  const step = async (ms, sdk) => {
+    time += ms
+    pulse(gate, { cardId: card.id, sdk })
+    await tick()
+  }
+  await step(20, { impression: true })
+  assert.deepEqual(sent, ["fill"])
+  await step(100, { outcome: "filled" })
+  await step(100, { outcome: "filled" })
+  await step(600)
+  await step(600)
+  assert.deepEqual(sent, ["fill", "sdk", "render"])
+  await step(20, { impression: true })
+  await step(200, { impression: true })
+  await pending
+  assert.deepEqual(sent, ["fill", "sdk", "render", "impression", "send"])
+})
+
+test("SDK 无填充时只使用服务端的后续卡片，不为未展示的广告计数", async () => {
+  const gate = createLiveGate({ configured: true })
+  pulse(gate)
+  const calls = []
+  const pending = gate.run({ prepare() {}, load: async () => ({
+    sdk: {}, card: {}, receipt: { impressionToken: "1" }, expiresAt: Date.now() + 5000,
+    async outcome(event) {
+      calls.push(event)
+      return { card: { title: "fallback" }, receipt: { impressionToken: "2" }, expiresAt: Date.now() + 5000 }
+    },
+  }) })
+  await tick()
+  pulse(gate, { cardId: gate.state("a").card.id, sdk: { outcome: "no_fill" } })
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(gate.state().card.title, "fallback")
+  pulse(gate, { active: false })
+  await assert.rejects(pending, /前台/)
+  assert.deepEqual(calls, ["no_fill"])
+  assert.equal(gate.state().stats.impressions, 0)
+})
+
+test("模型接口的顶层设备验证错误不会被 error 对象遮住，不回显原始内容", async () => {
+  const auth = createAuth({ fetchImpl: async () => json({
+    type: "error", code: "device_verification_required", error: { type: "api_error", message: "private" },
+  }, 403) })
+  await assert.rejects(auth.request(authOf(), "/api/workspace/inference/v1/messages"), (e) =>
+    e.status === 403 && e.code === "device_verification_required" && /模型对话/.test(e.message) && !e.message.includes("private"))
+})
+
+test("仅明确授权后在会话和模型接口发送摘要，拒绝选项优先，原值不出本机", async () => {
+  let reads = 0
+  const raw = "12345678-1234-1234-1234-123456789ABC"
+  const headers = []
+  const auth = createAuth({ verifyDevice: true, readDeviceId: async () => { reads++; return raw },
+    fetchImpl: async (_, init) => { headers.push(init.headers); return json({}) } })
+  const account = authOf()
+  const messages = "/api/workspace/inference/v1/messages"
+  await auth.request({ ...account, verifyDevice: false }, messages)
+  await auth.request(account, "/api/workspace/monetization/fill")
+  assert.equal(reads, 0)
+  await auth.request(account, "/api/auth/get-session")
+  await auth.request(account, messages)
+  assert.equal(reads, 1)
+  const values = headers.map(h => h["x-freecode-machine-identity"])
+  assert.deepEqual(values.slice(0, 2), [undefined, undefined])
+  assert.equal(values[2], values[3])
+  const payload = Buffer.from(values[2], "base64url").toString()
+  assert.equal(payload.includes(raw), false)
+  assert.match(JSON.parse(payload).c.os_machine, /^[\w-]{43}$/)
+  const denied = createAuth({ verifyDevice: true, readDeviceId: async () => "", fetchImpl: () => assert.fail() })
+  await assert.rejects(denied.request(account, messages), /设备标识/)
+})
+
+test("设备验证校验原账号，不一致时不加载广告、不切换账号", async () => {
+  let calls = 0
+  const backend = createBackend("freecode", { verifyDevice: true,
+    readDeviceId: async () => "12345678-1234-1234-1234-123456789ABC",
+    fetchImpl: async (url) => {
+      calls++
+      assert.ok(url.endsWith("/api/auth/get-session"))
+      return json({ user: { id: "another" } })
+    } })
+  await assert.rejects(backend.prepare(authOf(), {}), /账号与当前登录不一致/)
+  assert.equal(calls, 1)
 })

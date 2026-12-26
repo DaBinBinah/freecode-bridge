@@ -7,7 +7,7 @@ import v2 from "../opencode2.mjs"
 import { createBackend } from "../src/backend/index.mjs"
 import { createGate } from "../src/gate.mjs"
 import { PROVIDER_ID } from "../src/manifest.mjs"
-import { createPanelServer } from "../src/panel-server.mjs"
+import { createPanelLauncher, createPanelServer } from "../src/panel-server.mjs"
 
 const cards = [
   { sponsor: "A", title: {}, body: {}, cta: {} },
@@ -192,6 +192,8 @@ test("面板服务：只认本机地址、自己的来源和令牌", async () =>
     call("/api/beat", { method: "POST", headers: { "content-type": "application/json", "x-ui-token": panel.token, ...headers }, body })
   try {
     assert.equal((await call("/health")).status, 200)
+    assert.match((await call("/velocity.js")).text, /VelocitySDK/)
+    assert.match((await call("/sponsor.js")).text, /loadNativeAd/)
     const page = (await call("/")).text
     assert.ok(page.includes(panel.token) && !page.includes("__UI_TOKEN__"))
     assert.equal((await call("/", { headers: { host: "evil.example" } })).status, 403)
@@ -226,4 +228,25 @@ test("发布包入口和 Magpie 发现信息一致", async () => {
   const main = await import(new URL("../" + pkg.main, import.meta.url))
   assert.deepEqual(Object.keys(main), ["FreecodeBridgePlugin"])
   assert.equal(main.FreecodeBridgePlugin, entry.FreecodeBridgePlugin)
+})
+
+test("自动打开只使用监听端口，短时间不会重复启动浏览器", () => {
+  if (process.env.SSH_CONNECTION || (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY)) return
+  let time = 1000
+  const calls = []
+  const open = createPanelLauncher({
+    now: () => time,
+    launch(command, args, options) {
+      calls.push({ command, args, options })
+      return { on() {}, unref() {} }
+    },
+  })
+  assert.equal(open("1234/?input"), false)
+  assert.equal(open(14337), true)
+  assert.equal(open(14337), false)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].args.at(-1), "http://127.0.0.1:14337/")
+  assert.equal(calls[0].options.shell, undefined)
+  time += 60000
+  assert.equal(open(14444), true)
 })

@@ -12,14 +12,14 @@ export const RULES = {
 
 export const REASONS = {
   config: "还没有设置 freecode 提供的 OAuth clientId",
-  focus: "请让 Magpie 窗口保持在前台，并选中 Freecode Bridge 面板",
+  focus: "请将 Freecode Bridge 赞助面板切回前台",
   loading: "正在读取 freecode 赞助卡片",
   idle: "面板已就绪，发起对话时会加载赞助卡片",
   failed: "freecode 未确认赞助展示",
   expired: "赞助卡片已过期",
   duplicate: "已经处理过这次展示，不能重复计数",
   busy: "上一条请求还在等待赞助展示，请稍后重试",
-  closed: "Magpie 侧栏里的 Freecode Bridge 面板没有打开",
+  closed: "未连接到 Freecode Bridge 赞助面板",
   hidden: "赞助卡片现在看不见（面板被切走、最小化或滚出了画面）",
   settling: "赞助卡片刚显示，还没到计数时间",
 }
@@ -83,18 +83,21 @@ export function createGate({ placements, onImpression = () => {}, rules = {}, no
 export function createLiveGate({ configured, now = Date.now } = {}) {
   const stats = { impressions: 0, admitted: 0, held: 0 }
   const reported = new Map()
-  let loginState = "login"
+  let loginState = "login", resultState
+  // 心跳和可见时长不受系统校时影响，绝对过期时间仍使用服务端时间戳。
+  const elapsed = now === Date.now ? () => performance.now() : now
   const heartbeatMs = 250
   const staleMs = 850
   let panel, current, busy = false, usage, serial = 0
-  const active = () => panel && now() - panel.at <= staleMs && panel.active
+  const active = () => panel && elapsed() - panel.at <= staleMs && panel.active
   const blocked = () => {
     if (!configured) return "config"
-    if (!panel || now() - panel.at > staleMs) return "closed"
+    if (!panel || elapsed() - panel.at > staleMs) return "closed"
     if (!active()) return "focus"
     if (!current) return busy ? "loading" : "idle"
     if (current.failed) return "failed"
     if (now() >= current.expiresAt) return "expired"
+    if (current.sdk && !current.filled) return "loading"
     if (!current.visible) return "hidden"
     return current.confirmed ? "" : "settling"
   }
@@ -106,21 +109,35 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
         item.confirmed = true
         stats.impressions++
       }
-    }).catch(() => { item.failed = true })
+    }).catch((error) => { item.failed = error })
   }
-  function beat({ viewer, active: shown, visible, cardId, width, height, action }) {
-    const at = now()
+  function beat({ viewer, active: shown, visible, cardId, width, height, action, sdk }) {
+    const at = elapsed()
     if (active() && panel.viewer !== viewer) return
     const continuous = active() && panel.viewer === viewer
     panel = { at, viewer, active: shown === true && width > 0 && height > 0, viewport: { viewportWidth: width, viewportHeight: height } }
     const item = current
-    if (!item || item.failed || item.expiresAt <= at) return
-    const seen = active() && cardId === item.card.id && visible === true
+    if (!item || item.failed || item.expiresAt <= now()) return
+    const same = active() && cardId === item.card.id && (!item.sdk || item.viewer === viewer)
+    if (same && item.sdk && sdk) {
+      const { outcome, reasonCode } = sdk
+      if (!item.pending && ["filled", "no_fill", "error"].includes(outcome)) {
+        item.pending = true
+        const reason = outcome === "error" && /^velocity_(?:(init|load)_(auth_error|network_error|validation_error|config_error|ad_server_error|unknown)(?:_(400|401|403|408|429|500|502|503|504))?|creative_invalid|image_failed|image_timeout)$/.test(reasonCode)
+          ? reasonCode : undefined
+        item.outcome(outcome, reason).then((fallback) => {
+          if (outcome === "filled") item.filled = true
+          else item.next = fallback
+        }).catch((error) => { item.failed = error })
+      }
+      if (item.filled && sdk.impression === true) item.sdkSeen = true
+    }
+    const seen = same && visible === true && (!item.sdk || item.filled)
     if (!seen || !continuous || !item.visible) item.since = at
     item.visible = seen
     if (!seen) return
     const trackers = []
-    if (action && item.card.href && !item.clicked) {
+    if (action && (item.card.href || item.sdk) && !item.clicked) {
       item.clicked = true
       trackers.push("click")
       void report(item, "action")
@@ -130,7 +147,7 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       trackers.push("rendered")
       void report(item, "render")
     }
-    if (item.rendered && !item.sent && at - item.since >= RULES.minViewMs) {
+    if (item.rendered && (!item.sdk || item.sdkSeen) && !item.sent && at - item.since >= RULES.minViewMs) {
       item.sent = true
       trackers.push("viewable")
       void report(item, "impression")
@@ -139,51 +156,70 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
     return [...new Set(trackers.flatMap((event) => item.tracking?.[event] ?? []))]
   }
 
-  function requirePanel() {
-    if (!active()) throw sponsorError(blocked())
-  }
-  async function run({ prepare, load, send, signal }) {
+  async function run({ prepare, load, send, signal, launch, port }) {
     if (busy) throw sponsorError("busy")
     busy = true
+    resultState = undefined
     let item
     try {
       if (!configured) throw sponsorError("config")
-      // 从编辑器发起请求后，给用户几秒钟切回已打开的侧栏。这期间不发送任何上游数据。
-      const focusDeadline = now() + 5000
-      while (blocked() === "focus" && now() < focusDeadline) {
+      const requirePanel = () => {
         signal?.throwIfAborted()
-        await new Promise((resolve) => setTimeout(resolve, 80))
+        if (!active()) throw sponsorError(blocked(), port)
       }
-      requirePanel()
+      signal?.throwIfAborted()
+      // 供应商设置会盖住侧栏。只唤起本机页面，收到真实前台心跳前不请求卡片。
+      const waitForPanel = async (waitMs) => {
+        const until = elapsed() + waitMs
+        while (!active() && elapsed() < until) {
+          signal?.throwIfAborted()
+          await new Promise((resolve) => setTimeout(resolve, 80))
+        }
+        requirePanel()
+      }
+      if (!active()) {
+        const opened = launch?.(port)
+        await waitForPanel(opened ? 10000 : (launch || panel) ? 5000 : 0)
+      }
       current = undefined
       const result = await prepare()
       usage = result?.card ?? result
       result?.check?.()
-      signal?.throwIfAborted()
-      requirePanel()
+      // 在读取额度或请求卡片时短暂切走，可在移交素材前恢复焦点。
+      await waitForPanel(5000)
       item = await load(panel.viewport, requirePanel)
-      requirePanel()
+      await waitForPanel(5000)
       for (const [key, expires] of reported) if (expires <= now()) reported.delete(key)
-      const token = item.receipt.impressionToken
-      if (reported.has(token)) throw sponsorError("duplicate")
-      reported.set(token, item.expiresAt)
-      item.card.id = String(++serial)
-      current = item
-      const end = now() + 12000
+      function activate(candidate) {
+        const token = candidate.receipt.impressionToken
+        if (reported.has(token)) throw sponsorError("duplicate")
+        reported.set(token, candidate.expiresAt)
+        candidate.card.id = String(++serial)
+        candidate.viewer = panel.viewer
+        current = item = candidate
+      }
+      activate(item)
+      const end = elapsed() + (item.sdk ? 25000 : 12000)
       while (blocked()) {
         signal?.throwIfAborted()
-        if (!active() || item.failed || item.expiresAt <= now() || now() >= end) throw sponsorError(blocked())
+        if (item.failed?.type === "sponsor_card_required") throw item.failed
+        if (!active() || item.failed || item.expiresAt <= now() || elapsed() >= end) throw sponsorError(blocked(), port)
+        if (item.next) activate(item.next)
         await new Promise((resolve) => setTimeout(resolve, 40))
       }
       const guard = () => {
         signal?.throwIfAborted()
-        if (current !== item || blocked()) throw sponsorError(blocked() || "hidden")
+        if (current !== item || blocked()) throw sponsorError(blocked() || "hidden", port)
       }
+      resultState = "sending"
       const response = await send(item.receipt.conversationId, guard)
+      resultState = "sent"
       stats.admitted++
       return response
     } catch (error) {
       stats.held++
+      resultState = error.code === "device_verification_required" ? "device"
+        : resultState === "sending" ? "rejected" : error.type === "sponsor_card_required" ? "failed" : "stopped"
       if (current === item && !item?.confirmed) current = undefined
       throw error
     } finally {
@@ -197,15 +233,18 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       if (value !== "ready") usage = undefined
     },
     setUsage(value) { usage = value },
-    state() {
-      const item = current?.expiresAt > now() ? current : null
-      return { demo: false, heartbeatMs, loginState, reason: blocked(), open: !blocked(), stats: { ...stats }, usage,
-        card: item ? { ...item.card, rendered: !!item.rendered, counted: !!item.confirmed } : null }
+    state(viewer) {
+      const item = current?.expiresAt > now() && (!current.sdk || current.viewer === viewer) ? current : null
+      return { demo: false, heartbeatMs, loginState, resultState, reason: blocked(), open: !blocked(), stats: { ...stats }, usage,
+        card: item ? { ...item.card, sdk: item.sdk, filled: !!item.filled, rendered: !!item.rendered, counted: !!item.confirmed } : null }
     },
   }
 }
 
-function sponsorError(reason) {
-  const error = new Error(`请求没有发出：${REASONS[reason]}。请保持赞助卡片可见后重试。`)
+function sponsorError(reason, port) {
+  const hint = port && ["focus", "closed"].includes(reason)
+    ? `请打开 Magpie 侧栏或 http://127.0.0.1:${port}/ 并保持在前台后重试。`
+    : "请保持赞助卡片可见后重试。"
+  const error = new Error(`请求没有发出：${REASONS[reason]}。${hint}`)
   return Object.assign(error, { status: 403, type: "sponsor_card_required" })
 }
