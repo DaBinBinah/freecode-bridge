@@ -32,11 +32,11 @@ function placement(data, conversationId, turnNumber) {
   }
   if (data?.sdk || data?.indexOffer || c?.impreziaChat || (c?.kind && c.kind !== "sponsor") ||
       (c?.action && (c.action.type !== "open_url" || !c.action.url)) || data?.cards?.length > 1)
-    throw new ServiceError("这张赞助卡片需要专用组件，请在 freecode 官方客户端使用", 403, "sponsor_card_required")
+    throw Object.assign(new ServiceError("这张赞助卡片需要专用组件，请在 freecode 官方客户端使用", 403, "sponsor_card_required"), { panelReason: "unsupported" })
   if (!c) {
     const seconds = Math.ceil(data?.refreshAfterMs / 1000)
     const wait = Number.isFinite(seconds) && seconds > 0 ? `请在 ${seconds} 秒后重试` : "请稍后重试"
-    throw new ServiceError(`freecode 暂未提供有效的赞助卡片。${wait}，无需重新登录。`, 403, "sponsor_card_required")
+    throw Object.assign(new ServiceError(`freecode 暂未提供有效的赞助卡片。${wait}，无需重新登录。`, 403, "sponsor_card_required"), { panelReason: "noFill", retryAfter: Number.isSafeInteger(seconds) && seconds > 0 ? String(seconds) : undefined })
   }
   if (!text(c?.id) || !text(c.title) || !text(c.impressionToken) || !(Date.parse(c.expiresAt) > Date.now()) ||
       c.placement !== "working" || c.stage !== "working_initial")
@@ -96,7 +96,7 @@ export function createFreecodeBackend(options) {
       if (!model) throw new ServiceError("当前账号没有这个 freecode 模型", 404, "model_not_found")
       if (model.tool_call === false && body.tools?.length) throw new ServiceError("此模型不支持工具调用", 400, "invalid_request_error")
       const quota = await usage(account, data, signal)
-      return { card: quota.card, check: () => quota.check(body.model) }
+      return { model: { id: model.id, name: text(model.label) || text(model.name) || model.id }, card: quota.card, check: () => quota.check(body.model) }
     },
     async placement(account, body, viewport, signal, beforeSend) {
       const conversationId = randomUUID()
@@ -121,7 +121,7 @@ export function createFreecodeBackend(options) {
             const fallback = await write("sdk", { outcome, reasonCode })
             if (outcome !== "filled") {
               if (!fallback.cards?.length && !fallback.sdk && !fallback.indexOffer && outcome === "error")
-                throw new ServiceError("Velocity 赞助素材加载失败，请检查网络及浏览器的内容拦截设置。", 403, "sponsor_card_required")
+                throw Object.assign(new ServiceError("Velocity 赞助素材加载失败，请检查网络及浏览器的内容拦截设置。", 403, "sponsor_card_required"), { panelReason: "media" })
               return attach(fallback)
             }
           },

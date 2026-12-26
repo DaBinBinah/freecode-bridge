@@ -181,6 +181,7 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
     assert.deepEqual(calls.slice(-4).map((x) => x.op), ["fill", "render", "impression", "messages"])
     assert.equal(calls.at(-1).body.tools[0].name, tool.name)
     assert.equal(calls.at(-1).body.model, "from-server")
+    assert.deepEqual(desk.gate.state().model, { id: "from-server", name: "Live" })
     const stream = await chat({ stream: true, messages: [{ role: "user", content: "hi" }, { role: "assistant", content: [tool] },
       { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "ok" }] }] })
     assert.match(await stream.text(), /event: message_stop/)
@@ -421,4 +422,27 @@ test("设备验证校验原账号，不一致时不加载广告、不切换账�
     } })
   await assert.rejects(backend.prepare(authOf(), {}), /账号与当前登录不一致/)
   assert.equal(calls, 1)
+})
+
+test("赞助位空缺时显示服务端冷却时间，冷却内不重复加载也不要求再登录", async () => {
+  let t = Date.now(), fills = 0
+  const gate = createLiveGate({ configured: true, now: () => t })
+  const backend = createBackend("freecode", { fetchImpl: async () => {
+    fills++
+    return json({ cards: [], refreshAfterMs: 60000 })
+  } })
+  const load = () => backend.placement(authOf(), { messages: [{ role: "user", content: "hi" }] }, {})
+  const run = () => gate.run({ prepare() {}, load, send: () => assert.fail() })
+  pulse(gate)
+  await assert.rejects(run(), /60 秒/)
+  assert.equal(gate.state().resultState, "noFill")
+  assert.equal(gate.state().retryAt, t + 60000)
+  t += 30000
+  await assert.rejects(run(), /30 秒/)
+  assert.equal(fills, 1)
+  t += 30000
+  pulse(gate)
+  await assert.rejects(run(), /60 秒/)
+  assert.equal(fills, 2)
+  assert.equal(gate.state().stats.impressions, 0)
 })

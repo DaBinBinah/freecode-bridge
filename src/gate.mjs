@@ -83,7 +83,7 @@ export function createGate({ placements, onImpression = () => {}, rules = {}, no
 export function createLiveGate({ configured, now = Date.now } = {}) {
   const stats = { impressions: 0, admitted: 0, held: 0 }
   const reported = new Map()
-  let loginState = "login", resultState
+  let loginState = "login", resultState, model, requestId = 0, retryAt = 0
   // 心跳和可见时长不受系统校时影响，绝对过期时间仍使用服务端时间戳。
   const elapsed = now === Date.now ? () => performance.now() : now
   const heartbeatMs = 250
@@ -158,7 +158,15 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
 
   async function run({ prepare, load, send, signal, launch, port }) {
     if (busy) throw sponsorError("busy")
+    if (retryAt > now()) {
+      const seconds = Math.ceil((retryAt - now()) / 1000)
+      stats.held++
+      throw Object.assign(new Error(`freecode 暂无赞助卡片，请在 ${seconds} 秒后重试，无需重新登录。`),
+        { status: 403, type: "sponsor_card_required", retryAfter: String(seconds) })
+    }
     busy = true
+    requestId++
+    model = undefined
     resultState = undefined
     let item
     try {
@@ -183,6 +191,7 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       }
       current = undefined
       const result = await prepare()
+      model = result?.model
       usage = result?.card ?? result
       result?.check?.()
       // 在读取额度或请求卡片时短暂切走，可在移交素材前恢复焦点。
@@ -203,8 +212,10 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       while (blocked()) {
         signal?.throwIfAborted()
         if (item.failed?.type === "sponsor_card_required") throw item.failed
-        if (!active() || item.failed || item.expiresAt <= now() || elapsed() >= end) throw sponsorError(blocked(), port)
-        if (item.next) activate(item.next)
+        if (item.failed || item.expiresAt <= now() || elapsed() >= end) throw sponsorError(blocked(), port)
+        // 尚在加载时允许切回窗口。失焦期间不计时，卡片已确认后仍须在前台。
+        if (!active() && (item.confirmed || !launch)) throw sponsorError(blocked(), port)
+        if (active() && item.next) activate(item.next)
         await new Promise((resolve) => setTimeout(resolve, 40))
       }
       const guard = () => {
@@ -218,8 +229,10 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       return response
     } catch (error) {
       stats.held++
-      resultState = error.code === "device_verification_required" ? "device"
-        : resultState === "sending" ? "rejected" : error.type === "sponsor_card_required" ? "failed" : "stopped"
+      if (error.panelReason === "noFill" && error.retryAfter) retryAt = now() + Number(error.retryAfter) * 1000
+      resultState = error.panelReason || (error.code === "device_verification_required" ? "device"
+        : error.status === 401 ? "login" : error.status === 429 ? "quota"
+        : resultState === "sending" ? "rejected" : error.type === "sponsor_card_required" ? "failed" : "stopped")
       if (current === item && !item?.confirmed) current = undefined
       throw error
     } finally {
@@ -228,14 +241,15 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
   }
   return {
     beat, blocked, run,
+    progress: () => ({ busy, last: resultState }),
     setLoginState(value) {
       loginState = value
-      if (value !== "ready") usage = undefined
+      if (value !== "ready") usage = model = undefined
     },
     setUsage(value) { usage = value },
     state(viewer) {
       const item = current?.expiresAt > now() && (!current.sdk || current.viewer === viewer) ? current : null
-      return { demo: false, heartbeatMs, loginState, resultState, reason: blocked(), open: !blocked(), stats: { ...stats }, usage,
+      return { demo: false, heartbeatMs, loginState, model, resultState, requestId, busy, retryAt, reason: blocked(), open: !blocked(), stats: { ...stats }, usage,
         card: item ? { ...item.card, sdk: item.sdk, filled: !!item.filled, rendered: !!item.rendered, counted: !!item.confirmed } : null }
     },
   }
@@ -246,5 +260,7 @@ function sponsorError(reason, port) {
     ? `请打开 Magpie 侧栏或 http://127.0.0.1:${port}/ 并保持在前台后重试。`
     : "请保持赞助卡片可见后重试。"
   const error = new Error(`请求没有发出：${REASONS[reason]}。${hint}`)
-  return Object.assign(error, { status: 403, type: "sponsor_card_required" })
+  const panelReason = ["closed", "focus"].includes(reason) ? "focusLost"
+    : reason === "hidden" ? "hidden" : reason === "loading" ? "loadTimeout" : "failed"
+  return Object.assign(error, { status: 403, type: "sponsor_card_required", panelReason })
 }

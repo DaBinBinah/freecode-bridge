@@ -183,7 +183,7 @@ test("面板服务：只认本机地址、自己的来源和令牌", async () =>
       const req = request({ host: "127.0.0.1", port, path, method, headers }, async (res) => {
         let text = ""
         for await (const part of res) text += part
-        resolve({ status: res.statusCode, text })
+        resolve({ status: res.statusCode, text, headers: res.headers })
       })
       req.on("error", reject)
       req.end(body)
@@ -194,7 +194,21 @@ test("面板服务：只认本机地址、自己的来源和令牌", async () =>
     assert.equal((await call("/health")).status, 200)
     assert.match((await call("/velocity.js")).text, /VelocitySDK/)
     assert.match((await call("/sponsor.js")).text, /loadNativeAd/)
-    const page = (await call("/")).text
+    const sandbox = { origin: "null" }
+    const preflight = { ...sandbox, "access-control-request-method": "POST", "access-control-request-headers": "content-type,x-ui-token" }
+    const options = await call("/api/beat", { method: "OPTIONS", headers: preflight })
+    assert.equal(options.status, 204)
+    assert.equal(options.headers["access-control-allow-origin"], "null")
+    assert.match(options.headers["access-control-allow-headers"], /x-ui-token/)
+    assert.equal((await beat(sandbox)).headers["access-control-allow-origin"], "null")
+    assert.equal((await beat({ ...sandbox, "x-ui-token": "bad" })).status, 403)
+    assert.equal((await call("/api/beat", { method: "OPTIONS", headers: { ...preflight, origin: "https://evil.example" } })).status, 403)
+    assert.equal((await call("/api/beat", { method: "OPTIONS", headers: { ...preflight, "access-control-request-method": "DELETE" } })).status, 405)
+    for (const path of ["/sponsor.js", "/velocity.js"])
+      assert.equal((await call(path, { headers: sandbox })).headers["access-control-allow-origin"], "null")
+    const html = await call("/", { headers: sandbox })
+    assert.equal(html.headers["access-control-allow-origin"], undefined)
+    const page = html.text
     assert.ok(page.includes(panel.token) && !page.includes("__UI_TOKEN__"))
     assert.equal((await call("/", { headers: { host: "evil.example" } })).status, 403)
     assert.equal((await beat({ origin: "https://evil.example" })).status, 403)
@@ -235,6 +249,7 @@ test("自动打开只使用监听端口，短时间不会重复启动浏览器",
   let time = 1000
   const calls = []
   const open = createPanelLauncher({
+    native: false,
     now: () => time,
     launch(command, args, options) {
       calls.push({ command, args, options })
@@ -249,4 +264,26 @@ test("自动打开只使用监听端口，短时间不会重复启动浏览器",
   assert.equal(calls[0].options.shell, undefined)
   time += 60000
   assert.equal(open(14444), true)
+})
+
+test("macOS 面板只启动一次，编译失败时打开本机浏览器", async () => {
+  if (process.env.SSH_CONNECTION || process.platform !== "darwin") return
+  const { EventEmitter } = await import("node:events")
+  const calls = []
+  const open = createPanelLauncher({ native: true, launch(cmd, args) {
+    const child = new EventEmitter()
+    child.unref = () => {}
+    calls.push({ cmd, args, child })
+    return child
+  } })
+  assert.ok(open(14337))
+  assert.ok(open(14337))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].cmd, "/usr/bin/swiftc")
+  calls[0].child.emit("exit", 0)
+  assert.equal(calls[1].args.at(-1), "14337")
+  calls[1].child.emit("exit", 0)
+  assert.ok(open(14337))
+  calls[2].child.emit("exit", 1)
+  assert.deepEqual(calls[3].args, ["http://127.0.0.1:14337/"])
 })

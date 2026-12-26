@@ -2,19 +2,22 @@
 import { spawn } from "node:child_process"
 import { PLUGIN_VERSION } from "./manifest.mjs"
 import { randomBytes, timingSafeEqual } from "node:crypto"
-import { readFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
 
 const PAGE = readFileSync(new URL("../ui/index.html", import.meta.url), "utf8")
-const LOOPBACK = /^(127\.0\.0\.1|localhost)(:\d+)?$/i
-const LOOPBACK_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i
 const RETRY_MS = 2000
 
 // 只由已登录的对话请求触发。地址取自本机监听端口，命令和参数均不接受对话输入。
-export function createPanelLauncher({ launch = spawn, now = Date.now } = {}) {
+const macPanel = process.platform === "darwin" && existsSync("/Library/Developer/CommandLineTools/usr/bin/swift")
+export function createPanelLauncher({ launch = spawn, now = Date.now, native = macPanel } = {}) {
   let next = 0
-  return (port) => {
-    if (!Number.isInteger(port) || port < 1 || port > 65535 || now() < next) return false
+  let running = false
+  const browser = (port) => {
+    if (now() < next) return false
     const url = `http://127.0.0.1:${port}/`
     const command = process.platform === "darwin" ? ["/usr/bin/open", url]
       : process.platform === "win32" ? ["rundll32.exe", "url.dll,FileProtocolHandler", url]
@@ -27,6 +30,59 @@ export function createPanelLauncher({ launch = spawn, now = Date.now } = {}) {
       child.unref()
       return true
     } catch { return false }
+  }
+  return (port) => {
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || process.env.SSH_CONNECTION) return false
+    if (!native) return browser(port)
+    if (running) return true
+    let dir
+    const cleanup = () => {
+      process.off("exit", cleanup)
+      running = false
+      if (dir) {
+        try { rmSync(dir, { recursive: true, force: true }) } catch { /* OS temp directory */ }
+        dir = undefined
+      }
+    }
+    const fallback = () => {
+      if (!dir) return
+      cleanup()
+      native = false
+      browser(port)
+    }
+    try {
+      const script = fileURLToPath(new URL("../ui/Panel.swift", import.meta.url))
+      dir = mkdtempSync(join(tmpdir(), "freecode-panel-"))
+      const app = join(dir, "Freecode Bridge.app")
+      const bin = join(app, "Contents/MacOS")
+      mkdirSync(bin, { recursive: true })
+      writeFileSync(join(app, "Contents/Info.plist"), `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.dabin.freecode-bridge.panel</string>
+<key>CFBundleName</key><string>Freecode Bridge</string>
+<key>CFBundleExecutable</key><string>Panel</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>`)
+      running = true
+      process.once("exit", cleanup)
+      const compile = launch("/usr/bin/swiftc", [script, "-o", join(bin, "Panel")], { stdio: "ignore", timeout: 7000 })
+      compile.once("error", fallback)
+      compile.once("exit", (code) => {
+        if (code !== 0) return fallback()
+        try {
+          const child = launch("/usr/bin/open", ["-n", "-W", app, "--args", String(port)], { stdio: "ignore" })
+          child.once("error", fallback)
+          child.once("exit", (status) => status > 0 ? fallback() : cleanup())
+          child.unref()
+        } catch { fallback() }
+      })
+      compile.unref()
+      return true
+    } catch {
+      cleanup()
+      return browser(port)
+    }
   }
 }
 
@@ -41,12 +97,31 @@ export function createPanelServer({ gate, port, onError = () => {} }) {
     }
     try {
       const path = new URL(req.url, "http://127.0.0.1").pathname
-      // 防 DNS 重绑定和别的网站跨站调用；Magpie 的页面框架会带 Origin: null，由令牌把关
-      if (!LOOPBACK.test(req.headers.host ?? "")) return send(403, { error: "forbidden host" })
+      const host = req.headers.host?.toLowerCase()
+      const bound = server.address()?.port
+      if (host !== `127.0.0.1:${bound}` && host !== `localhost:${bound}`) return send(403, { error: "forbidden host" })
       const origin = req.headers.origin
-      if (origin && origin !== "null" && !LOOPBACK_ORIGIN.test(origin)) return send(403, { error: "forbidden origin" })
+      if (origin && origin !== "null" && origin !== `http://${host}`) return send(403, { error: "forbidden origin" })
 
-      if (req.method === "GET" && path === "/health") return send(200, { ok: true, name: "freecode-bridge", version: PLUGIN_VERSION, reason: gate.blocked(), demo: gate.state().demo !== false })
+      // Magpie 嵌入页的来源为 null。只让它读取脚本与带令牌的心跳响应。
+      // 不给包含令牌的 HTML 添加 CORS，其他沙盒页面不能据此获取令牌。
+      const heartbeat = path === "/api/beat"
+      const script = path === "/velocity.js" || path === "/sponsor.js"
+      if (origin === "null" && (heartbeat || script)) {
+        res.setHeader("Vary", "Origin")
+        res.setHeader("Access-Control-Allow-Origin", "null")
+        if (req.method === "OPTIONS") {
+          const method = heartbeat ? "POST" : "GET"
+          if (req.headers["access-control-request-method"] !== method) return send(405, { error: "method not allowed" })
+          res.setHeader("Access-Control-Allow-Methods", method)
+          if (heartbeat) res.setHeader("Access-Control-Allow-Headers", "content-type, x-ui-token")
+          res.setHeader("Access-Control-Max-Age", "600")
+          res.writeHead(204)
+          return res.end()
+        }
+      }
+
+      if (req.method === "GET" && path === "/health") return send(200, { ok: true, name: "freecode-bridge", version: PLUGIN_VERSION, reason: gate.blocked(), ...gate.progress?.(), demo: gate.state().demo !== false })
       if (req.method === "GET" && path === "/") return send(200, PAGE.replace("__UI_TOKEN__", token), "text/html; charset=utf-8")
       if (req.method === "GET" && path === "/velocity.js") {
         const file = new URL(import.meta.resolve("@velocityio/web-sdk"))
