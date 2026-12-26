@@ -6,7 +6,7 @@ import * as entry from "../opencode.mjs"
 import v2 from "../opencode2.mjs"
 import { createBackend } from "../src/backend/index.mjs"
 import { createGate } from "../src/gate.mjs"
-import { PROVIDER_ID } from "../src/manifest.mjs"
+import { PROVIDER_ICON, PROVIDER_ID } from "../src/manifest.mjs"
 import { createPanelLauncher, createPanelServer } from "../src/panel-server.mjs"
 
 const cards = [
@@ -209,6 +209,7 @@ test("面板服务：只认本机地址、自己的来源和令牌", async () =>
     const html = await call("/", { headers: sandbox })
     assert.equal(html.headers["access-control-allow-origin"], undefined)
     const page = html.text
+    assert.ok(page.includes(PROVIDER_ICON) && !page.includes("__PROVIDER_ICON__"))
     assert.ok(page.includes(panel.token) && !page.includes("__UI_TOKEN__"))
     assert.equal((await call("/", { headers: { host: "evil.example" } })).status, 403)
     assert.equal((await beat({ origin: "https://evil.example" })).status, 403)
@@ -237,7 +238,9 @@ test("发布包入口和 Magpie 发现信息一致", async () => {
   assert.ok(!pkg.private)
   assert.ok(pkg.keywords.includes("magpie-plugin") && pkg.keywords.includes(PROVIDER_ID))
   assert.ok(pkg.magpie.summary.zh && pkg.magpie.summary.en)
-  assert.match(pkg.magpie.icon, /^data:image\//)
+  const logo = readFileSync(new URL("../" + pkg.magpie.page.icon, import.meta.url))
+  assert.equal(pkg.magpie.icon, "data:image/png;base64," + logo.toString("base64"))
+  assert.equal(PROVIDER_ICON, pkg.magpie.icon)
   assert.equal(pkg.repository.url, "git+https://github.com/DaBinBinah/freecode-bridge.git")
   const main = await import(new URL("../" + pkg.main, import.meta.url))
   assert.deepEqual(Object.keys(main), ["FreecodeBridgePlugin"])

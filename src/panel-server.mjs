@@ -1,6 +1,6 @@
 // 面板的本机服务：只监听 127.0.0.1，只提供面板页面和卡片状态，不提供对话接口。
 import { spawn } from "node:child_process"
-import { PLUGIN_VERSION } from "./manifest.mjs"
+import { PLUGIN_VERSION, PROVIDER_ICON } from "./manifest.mjs"
 import { randomBytes, timingSafeEqual } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { tmpdir } from "node:os"
@@ -8,7 +8,7 @@ import { join } from "node:path"
 import { existsSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
 
-const PAGE = readFileSync(new URL("../ui/index.html", import.meta.url), "utf8")
+const PAGE = readFileSync(new URL("../ui/index.html", import.meta.url), "utf8").replaceAll("__PROVIDER_ICON__", PROVIDER_ICON)
 const RETRY_MS = 2000
 
 // 只由已登录的对话请求触发。地址取自本机监听端口，命令和参数均不接受对话输入。
