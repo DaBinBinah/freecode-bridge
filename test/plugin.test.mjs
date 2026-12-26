@@ -281,6 +281,7 @@ test("macOS 面板只启动一次，编译失败时打开本机浏览器", async
   assert.equal(calls.length, 1)
   assert.equal(calls[0].cmd, "/usr/bin/swiftc")
   calls[0].child.emit("exit", 0)
+  assert.ok(calls[1].args.includes("-g"), "自动打开浮窗时保留当前应用的键盘焦点")
   assert.equal(calls[1].args.at(-1), "14337")
   calls[1].child.emit("exit", 0)
   assert.ok(open(14337))

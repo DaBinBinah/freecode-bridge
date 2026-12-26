@@ -84,7 +84,7 @@ test("拒绝站外授权链接、过期授权和不完整的额度", async () =>
 const pulse = (gate, patch) => gate.beat({ viewer: "a", width: 320, height: 640, active: true,
   visible: true, cardId: gate.state().card?.id, ...patch })
 
-test("普通卡片必须连续可见，展示回执确认之前不放行，失焦立即拦下", async () => {
+test("普通卡片必须连续可见，展示回执确认之前不放行，不可见立即拦下", async () => {
   let t = Date.now()
   const events = []
   const gate = createLiveGate({ configured: true, now: () => t })
@@ -115,7 +115,7 @@ test("普通卡片必须连续可见，展示回执确认之前不放行，失�
   assert.equal(gate.blocked(), "settling")
   step(50, { active: false })
   confirm()
-  await assert.rejects(pending, /前台/)
+  await assert.rejects(pending, /可见/)
   pulse(gate)
   await assert.rejects(run(), /重复/)
 })
@@ -327,7 +327,7 @@ test("自动打开面板后等待真实心跳，取消或启动失败不能放�
   assert.equal(timeout.state().stats.impressions, 0)
 })
 
-test("Velocity 只交给前台页面，SDK 和真实可见时长均达标后才上报一次", async () => {
+test("Velocity 只交给可见页面，SDK 和真实可见时长均达标后才上报一次", async () => {
   let time = Date.now()
   const gate = createLiveGate({ configured: true, now: () => time })
   const sent = []
@@ -391,7 +391,7 @@ test("SDK 无填充时只使用服务端的后续卡片，不为未展示的广�
   await new Promise((resolve) => setTimeout(resolve, 90))
   assert.equal(gate.state().card.title, "fallback")
   pulse(gate, { active: false })
-  await assert.rejects(pending, /前台/)
+  await assert.rejects(pending, /可见/)
   assert.deepEqual(calls, ["no_fill"])
   assert.equal(gate.state().stats.impressions, 0)
 })

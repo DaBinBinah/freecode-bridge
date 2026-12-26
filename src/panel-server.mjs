@@ -71,7 +71,7 @@ export function createPanelLauncher({ launch = spawn, now = Date.now, native = m
       compile.once("exit", (code) => {
         if (code !== 0) return fallback()
         try {
-          const child = launch("/usr/bin/open", ["-n", "-W", app, "--args", String(port)], { stdio: "ignore" })
+          const child = launch("/usr/bin/open", ["-g", "-n", "-W", app, "--args", String(port)], { stdio: "ignore" })
           child.once("error", fallback)
           child.once("exit", (status) => status > 0 ? fallback() : cleanup())
           child.unref()

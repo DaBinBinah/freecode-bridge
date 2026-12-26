@@ -1,0 +1,75 @@
+import assert from "node:assert/strict"
+import { readFileSync } from "node:fs"
+import { test } from "node:test"
+import { runInNewContext } from "node:vm"
+
+const script = readFileSync(new URL("../ui/index.html", import.meta.url), "utf8").split("<script>")[1].split("</script>")[0]
+
+// Run the actual panel with a local mock DOM and no network or ad SDK.
+async function panel(probe) {
+  const nodes = new Map()
+  let next, observe, last
+  const state = { demo: false, stats: {}, reason: "focus", loginState: "ready" }
+  const document = {
+    visibilityState: "visible", hasFocus: () => false, documentElement: { dataset: {} }, addEventListener() {},
+    getElementById(id) {
+      if (!nodes.has(id)) nodes.set(id, {
+        addEventListener() {}, removeAttribute() {}, replaceChildren() {}, classList: { toggle() {} },
+        querySelectorAll: () => [], getBoundingClientRect: () => ({ x: 10, y: 30, left: 10, top: 30,
+          width: 300, height: 150, right: 310, bottom: 180 }),
+      })
+      return nodes.get(id)
+    },
+  }
+  runInNewContext(script, {
+    document, URLSearchParams, location: { search: "?lang=zh&theme=light" }, crypto: { randomUUID: () => "local" },
+    window: { addEventListener() {}, webkit: { messageHandlers: { sponsorVisible: probe } } },
+    innerWidth: 400, innerHeight: 700,
+    IntersectionObserver: class { constructor(fn) { observe = fn } observe() {} disconnect() {} },
+    setTimeout(fn) { next = fn }, clearTimeout() {},
+    async fetch(path, init) {
+      last = JSON.parse(init.body)
+      return { ok: true, json: async () => state }
+    },
+  })
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+  await tick()
+  assert.ok(next)
+  assert.equal(nodes.get("resume").hidden, true)
+  assert.match(nodes.get("status").textContent, /就绪/)
+  state.busy = true
+  state.card = { id: "1", title: "local test" }
+  await next()
+  observe([{ isIntersecting: true, intersectionRatio: 1 }])
+  await tick()
+  return { document, nodes, async beat() { await next(); return last } }
+}
+
+test("浮窗无需输入焦点，但必须核实卡片位置，隐藏、遮挡、查询失败均停止计时", async () => {
+  let result = true, bounds
+  const ui = await panel({ postMessage(rect) {
+    bounds = [...rect]
+    if (result === null) throw Error("no measurement")
+    return result
+  } })
+  assert.equal((await ui.beat()).visible, true)
+  assert.deepEqual(bounds, [400, 700, 10, 30, 300, 150])
+  assert.equal(ui.nodes.get("resume").hidden, true)
+  for (result of [false, null, undefined]) {
+    const beat = await ui.beat()
+    assert.equal(beat.active, false)
+    assert.equal(beat.visible, false)
+  }
+  result = true
+  ui.document.visibilityState = "hidden"
+  assert.equal((await ui.beat()).visible, false)
+  ui.document.visibilityState = "visible"
+  assert.equal((await ui.beat()).visible, true)
+})
+
+test("普通网页失焦时仍暂停，重新聚焦后恢复", async () => {
+  const ui = await panel()
+  assert.equal((await ui.beat()).visible, false)
+  ui.document.hasFocus = () => true
+  assert.equal((await ui.beat()).visible, true)
+})

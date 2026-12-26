@@ -85,14 +85,15 @@
       legacy: "当前是旧版演示密钥。请在供应商中移除演示登录，然后用浏览器登录 freecode。",
       live: "使用你自己的 freecode 账号。赞助匹配可能使用部分请求文本。",
       terms: "服务条款", privacy: "隐私政策", choices: "管理数据授权", ad: "赞助", visit: "了解更多",
-      sending: "展示已确认，正在等待模型响应…", sent: "模型已响应，可以切回对话窗口。",
+      sending: "展示已确认，正在等待模型响应…", sent: "模型已响应。",
       device: "freecode 要求验证设备。请在登录时查看设备授权选项。",
       rejected: "赞助展示已确认，模型请求失败。请查看调用工具中的错误提示。", stopped: "请求已停止。请查看调用工具中的错误提示。",
-      focusLost: "请求已停止。赞助窗口未在前台，请重试并保持窗口选中。",
+      focusLost: "请求已停止。请让赞助卡片重新可见后重试。",
       resume: "点击此处，让窗口回到前台", noFill: "freecode 暂时没有可展示的赞助卡片，请稍后再试。",
       unsupported: "此卡片需要专用组件，请在 freecode 官方客户端使用。",
       quota: "额度不足或请求过于频繁，请稍后再试。", loadTimeout: "赞助卡片加载超时，请检查网络后重试。",
-      idle: "面板已就绪，发送请求后加载赞助卡片", focus: "请点击面板空白处，让赞助面板保持在前台",
+      covered: "请让赞助窗口露出，至少一半卡片可见即可，无需点击。",
+      idle: "面板已就绪，发送请求后加载赞助卡片", focus: "请点击面板，让浏览器或侧栏保持在前台",
       loading: "正在读取额度和赞助卡片…", failed: "赞助展示未获确认，请重试", expired: "卡片已过期，下一次请求将重新加载",
       config: "尚未配置 freecode OAuth 客户端 ID，请查看插件说明。", reset: "重置", media: "赞助图片未能加载，请重试",
       tag: "赞助 · 演示广告", impressions: "已计展示", admitted: "已放行请求", held: "已拦下请求",
@@ -105,13 +106,14 @@
       legacy: "Remove the old demo key from the provider and sign in to freecode in your browser.",
       live: "Use your own freecode account. Sponsor matching may use part of your prompt.",
       terms: "Terms", privacy: "Privacy", choices: "Data preferences", ad: "Sponsored", visit: "Learn more",
-      sending: "Impression confirmed. Waiting for the model…", sent: "The model responded. Return to your chat.",
+      sending: "Impression confirmed. Waiting for the model…", sent: "The model responded.",
       device: "Device verification required. Check the device options when signing in.",
       rejected: "Impression confirmed. Model request failed. Check the error in your chat.", stopped: "Request stopped. Check the error in your chat.",
-      focusLost: "Request stopped. Try again and keep this window focused.",
+      focusLost: "Request stopped. Make the sponsor card visible and retry.",
       resume: "Click here to focus this panel", noFill: "No sponsor card available. Please try again later.",
       unsupported: "This card requires the official freecode app.",
       quota: "Quota or request limit reached. Try again later.", loadTimeout: "Sponsor card timed out. Check your connection and retry.",
+      covered: "Keep at least half of the card visible. You can work in another app.",
       idle: "Ready. Send a request to load a sponsor card.", focus: "Click inside this panel and keep it in the foreground.",
       loading: "Loading usage and sponsor card…", failed: "Impression not confirmed. Please retry.", expired: "Card expired. Send a new request.",
       config: "Configure the freecode OAuth client ID. See the plugin README.", reset: "Resets", media: "Sponsor image failed to load. Retry the request.",
@@ -135,7 +137,23 @@
   let cardId = "", live = false, every = 1000, timer, busy = false, again = false
   let native, controller, sdk
   let inView = false, observer, clicked = false, usageKey, mediaError = false
-  const active = () => document.visibilityState === "visible" && (!live || document.hasFocus())
+  const probe = window.webkit?.messageHandlers?.sponsorVisible
+  const active = () => document.visibilityState === "visible" && (!live || !!probe || document.hasFocus())
+  async function onScreen(seen) {
+    if (!active()) return false
+    if (!probe) return document.hasFocus()
+    // WKWebView knows the page viewport. Only macOS can check overlapping windows.
+    const bounds = () => {
+      const r = seen && (native || $("card")).getBoundingClientRect()
+      return r ? [innerWidth, innerHeight, r.x, r.y, r.width, r.height]
+               : [innerWidth, innerHeight, 0, 0, innerWidth, innerHeight]
+    }
+    const before = bounds()
+    try {
+      if (await probe.postMessage(before) !== true || !active()) return false
+      return bounds().every((v, i) => v === before[i])
+    } catch { return false }
+  }
   function visible() {
     const node = native || $("card")
     if (!cardId || !inView || !active() || node.hidden || mediaError) return false
@@ -241,7 +259,8 @@
     busy = true
     clearTimeout(timer)
     try {
-      const body = { viewer, cardId, sdk, visible: seen && !interrupted, active: document.hasFocus() && active(), width: innerWidth, height: innerHeight, action: clicked }
+      const shown = await onScreen(seen)
+      const body = { viewer, cardId, sdk, visible: seen && !interrupted && visible() && (!live || shown), active: shown, width: innerWidth, height: innerHeight, action: clicked }
       clicked = interrupted = false
       const res = await fetch("api/beat", {
         method: "POST", credentials: "omit", keepalive: true,
@@ -263,10 +282,10 @@
       $("note").textContent = live ? words.live : words.note
       $("model").hidden = !s.model
       $("model").textContent = s.model ? s.model.name + " · " + s.model.id : ""
-      $("resume").hidden = !live || document.hasFocus() || (s.resultState && !s.busy)
+      $("resume").hidden = !!probe || !live || !s.busy || document.hasFocus()
       quota(s.usage)
       if ((s.card?.id || "") !== cardId) render(s.card)
-      if (native && s.card?.filled && !native.isConnected && active()) {
+      if (native && s.card?.filled && !native.isConnected && shown && active()) {
         $("card").after(native)
         observe(s.card, native)
       }
@@ -274,7 +293,9 @@
         fetch(url, { credentials: "omit", mode: "no-cors", redirect: "error", keepalive: true, referrerPolicy: "no-referrer" }).catch(() => {})
       }
       const loginHint = live && !s.card && s.loginState !== "ready" && ["idle", "focus"].includes(s.reason) && s.loginState
-      const status = mediaError ? "media" : loginHint || s.resultState || (!live || document.hasFocus() ? (s.open ? "open" : s.reason) : "focus")
+      const reason = !live || shown ? (s.open ? "open" : s.reason) : "focus"
+      const hint = reason !== "focus" ? reason : !s.busy ? "idle" : probe ? "covered" : "focus"
+      const status = mediaError ? "media" : loginHint || s.resultState || hint
       show(status === "limited" ? "quota" : status, status === "sent" || status === "open")
       if ((status === "noFill" || status === "limited") && s.retryAt) {
         const seconds = Math.ceil((s.retryAt - Date.now()) / 1000)

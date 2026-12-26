@@ -12,7 +12,7 @@ export const RULES = {
 
 export const REASONS = {
   config: "还没有设置 freecode 提供的 OAuth clientId",
-  focus: "请将 Freecode Bridge 赞助面板切回前台",
+  focus: "无法确认 Freecode Bridge 赞助窗口可见",
   loading: "正在读取 freecode 赞助卡片",
   idle: "面板已就绪，发起对话时会加载赞助卡片",
   failed: "freecode 未确认赞助展示",
@@ -180,7 +180,7 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
         if (!active()) throw sponsorError(blocked(), port)
       }
       signal?.throwIfAborted()
-      // 供应商设置会盖住侧栏。只唤起本机页面，收到真实前台心跳前不请求卡片。
+      // 供应商设置会盖住侧栏。只唤起本机页面，收到真实可见心跳前不请求卡片。
       const waitForPanel = async (waitMs) => {
         const until = elapsed() + waitMs
         while (!active() && elapsed() < until) {
@@ -217,7 +217,7 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
         signal?.throwIfAborted()
         if (["sponsor_card_required", "rate_limit_error"].includes(item.failed?.type)) throw item.failed
         if (item.failed || item.expiresAt <= now() || elapsed() >= end) throw sponsorError(blocked(), port)
-        // 尚在加载时允许切回窗口。失焦期间不计时，卡片已确认后仍须在前台。
+        // 尚在加载时允许切回窗口。隐藏期间不计时，卡片已确认后仍须可见。
         if (!active() && (item.confirmed || !launch)) throw sponsorError(blocked(), port)
         if (active() && item.next) activate(item.next)
         await new Promise((resolve) => setTimeout(resolve, 40))
@@ -262,7 +262,7 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
 
 function sponsorError(reason, port) {
   const hint = port && ["focus", "closed"].includes(reason)
-    ? `请打开 Magpie 侧栏或 http://127.0.0.1:${port}/ 并保持在前台后重试。`
+    ? `请让赞助浮窗可见，或在前台打开 Magpie 侧栏或 http://127.0.0.1:${port}/ 后重试。`
     : "请保持赞助卡片可见后重试。"
   const error = new Error(`请求没有发出：${REASONS[reason]}。${hint}`)
   const panelReason = ["closed", "focus"].includes(reason) ? "focusLost"
