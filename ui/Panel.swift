@@ -98,7 +98,7 @@ final class Panel: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         window.orderFrontRegardless()
         view.load(URLRequest(url: home))
         // A disconnected plugin cannot leave an orphan floating window.
-        Timer.scheduledTimer(withTimeInterval: 120, repeats: false) { _ in NSApp.terminate(nil) }
+        Timer.scheduledTimer(withTimeInterval: 210, repeats: false) { _ in NSApp.terminate(nil) }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {

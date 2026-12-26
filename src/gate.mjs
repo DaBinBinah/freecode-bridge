@@ -156,10 +156,12 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
     return [...new Set(trackers.flatMap((event) => item.tracking?.[event] ?? []))]
   }
 
-  async function run({ prepare, load, send, signal, launch, port }) {
+  async function run({ prepare, load, send, signal, launch, port, waitForSponsor = false }) {
     if (busy) throw sponsorError("busy")
-    if (retryAt > now()) {
-      const seconds = Math.ceil((retryAt - now()) / 1000)
+    const remaining = retryAt - now()
+    const resume = waitForSponsor && resultState !== "limited" && remaining > 0 && remaining <= 60_000
+    if (remaining > 0 && !resume) {
+      const seconds = Math.ceil(remaining / 1000)
       stats.held++
       if (resultState === "limited")
         throw Object.assign(new Error(`freecode 暂时限制了请求，请在 ${seconds} 秒后重试。`),
@@ -167,12 +169,12 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       throw Object.assign(new Error(`freecode 暂无赞助卡片，请在 ${seconds} 秒后重试，无需重新登录。`),
         { status: 403, type: "sponsor_card_required", retryAfter: String(seconds) })
     }
-    retryAt = 0
+    if (!resume) retryAt = 0
     busy = true
     requestId++
     model = undefined
-    resultState = undefined
-    let item
+    resultState = resume ? "waitingSponsor" : undefined
+    let item, refreshed = false
     try {
       if (!configured) throw sponsorError("config")
       const requirePanel = () => {
@@ -194,33 +196,61 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
         await waitForPanel(opened ? 10000 : (launch || panel) ? 5000 : 0)
       }
       current = undefined
-      const result = await prepare()
-      model = result?.model
-      usage = result?.card ?? result
-      result?.check?.()
-      // 在读取额度或请求卡片时短暂切走，可在移交素材前恢复焦点。
-      await waitForPanel(5000)
-      item = await load(panel.viewport, requirePanel)
-      await waitForPanel(5000)
-      for (const [key, expires] of reported) if (expires <= now()) reported.delete(key)
-      function activate(candidate) {
-        const token = candidate.receipt.impressionToken
-        if (reported.has(token)) throw sponsorError("duplicate")
-        reported.set(token, candidate.expiresAt)
-        candidate.card.id = String(++serial)
-        candidate.viewer = panel.viewer
-        current = item = candidate
+      // 只在发送模型请求之前等待一次。空卡片没有展示回执，不能拿来放行。
+      async function waitForRefresh() {
+        current = item = undefined
+        resultState = "waitingSponsor"
+        while (retryAt > now()) {
+          requirePanel()
+          await new Promise((resolve) => setTimeout(resolve, Math.min(200, retryAt - now())))
+        }
+        requirePanel()
+        resultState = undefined
+        retryAt = 0
+        refreshed = true
       }
-      activate(item)
-      const end = elapsed() + (item.sdk ? 25000 : 12000)
-      while (blocked()) {
-        signal?.throwIfAborted()
-        if (["sponsor_card_required", "rate_limit_error"].includes(item.failed?.type)) throw item.failed
-        if (item.failed || item.expiresAt <= now() || elapsed() >= end) throw sponsorError(blocked(), port)
-        // 尚在加载时允许切回窗口。隐藏期间不计时，卡片已确认后仍须可见。
-        if (!active() && (item.confirmed || !launch)) throw sponsorError(blocked(), port)
-        if (active() && item.next) activate(item.next)
-        await new Promise((resolve) => setTimeout(resolve, 40))
+
+      async function display() {
+        const result = await prepare()
+        model = result?.model
+        usage = result?.card ?? result
+        result?.check?.()
+        // 在读取额度或请求卡片时短暂切走，可在移交素材前恢复焦点。
+        await waitForPanel(5000)
+        item = await load(panel.viewport, requirePanel)
+        await waitForPanel(5000)
+        for (const [key, expires] of reported) if (expires <= now()) reported.delete(key)
+        function activate(candidate) {
+          const token = candidate.receipt.impressionToken
+          if (reported.has(token)) throw sponsorError("duplicate")
+          reported.set(token, candidate.expiresAt)
+          candidate.card.id = String(++serial)
+          candidate.viewer = panel.viewer
+          current = item = candidate
+        }
+        activate(item)
+        const end = elapsed() + (item.sdk ? 25000 : 12000)
+        while (blocked()) {
+          signal?.throwIfAborted()
+          if (["sponsor_card_required", "rate_limit_error"].includes(item.failed?.type)) throw item.failed
+          if (item.failed || item.expiresAt <= now() || elapsed() >= end) throw sponsorError(blocked(), port)
+          // 尚在加载时允许切回窗口。隐藏期间不计时，卡片已确认后仍须可见。
+          if (!active() && (item.confirmed || !launch)) throw sponsorError(blocked(), port)
+          if (active() && item.next) activate(item.next)
+          await new Promise((resolve) => setTimeout(resolve, 40))
+        }
+      }
+
+      if (resume) await waitForRefresh()
+      try {
+        await display()
+      } catch (error) {
+        const seconds = Number(error.retryAfter)
+        if (!waitForSponsor || resume || error.panelReason !== "noFill" || item?.sent ||
+            !Number.isInteger(seconds) || seconds < 1 || seconds > 60) throw error
+        retryAt = now() + seconds * 1000
+        await waitForRefresh()
+        await display()
       }
       const guard = () => {
         signal?.throwIfAborted()
@@ -233,6 +263,8 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       return response
     } catch (error) {
       stats.held++
+      if (refreshed && error.panelReason === "noFill")
+        error.message = "等待后仍无卡片，本次模型请求未发出。" + error.message
       const limited = error.status === 429 && error.retryAfter
       if ((error.panelReason === "noFill" || limited) && error.retryAfter) retryAt = now() + Number(error.retryAfter) * 1000
       resultState = error.panelReason || (error.code === "device_verification_required" ? "device"
@@ -246,7 +278,7 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
   }
   return {
     beat, blocked, run,
-    progress: () => ({ busy, last: resultState }),
+    progress: () => ({ busy, last: resultState, ...(retryAt > now() && { retryAt }) }),
     setLoginState(value) {
       loginState = value
       if (value !== "ready") usage = model = undefined

@@ -506,3 +506,168 @@ test("不可用的每日额度与模型活动额度分别检查，活动额度�
   assert.throws(() => check("paused"), /不可用/)
   check("bonus")
 })
+
+const noFill = (retryAfter = "60") => Object.assign(new Error("暂无赞助卡片"), {
+  panelReason: "noFill", type: "sponsor_card_required", status: 403, retryAfter,
+})
+
+async function eventually(check) {
+  const end = Date.now() + 1800
+  while (!check()) {
+    if (Date.now() > end) assert.fail("等待测试状态超时")
+    await new Promise((resolve) => setTimeout(resolve, 15))
+  }
+}
+
+test("流式请求等待缺卡倒计时，重新核对额度，收到新的有效展示回执后只发一次", async () => {
+  let t = Date.now(), fills = 0
+  const gate = createLiveGate({ configured: true, now: () => t })
+  const events = []
+  pulse(gate)
+  const pending = gate.run({
+    waitForSponsor: true,
+    prepare() { events.push("prepare") },
+    async load() {
+      if (++fills === 1) throw noFill()
+      return { receipt: { impressionToken: "new-card", conversationId: "same" }, expiresAt: t + 5000,
+        card: { title: "local" }, async report(event) { events.push(event) } }
+    },
+    send(id, guard) { guard(); assert.equal(id, "same"); events.push("send") },
+  })
+  await eventually(() => gate.progress().last === "waitingSponsor")
+  assert.equal(gate.state().retryAt, t + 60000)
+  assert.equal(gate.state().busy, true)
+  assert.equal(gate.state().card, null)
+  t += 59000
+  pulse(gate)
+  await new Promise((resolve) => setTimeout(resolve, 220))
+  assert.equal(fills, 1)
+  t += 1000
+  pulse(gate)
+  await eventually(() => gate.state().card)
+  pulse(gate)
+  await tick()
+  t += 600
+  pulse(gate)
+  assert.deepEqual(events, ["prepare", "prepare", "render"])
+  t += 400
+  pulse(gate)
+  await pending
+  assert.deepEqual(events, ["prepare", "prepare", "render", "impression", "send"])
+  assert.deepEqual(gate.state().stats, { impressions: 1, admitted: 1, held: 0 })
+  assert.equal(gate.state().retryAt, 0)
+})
+
+test("无填充的 SDK 收到等待提示时清除旧卡，第二次无卡后立即停止", async () => {
+  let t = Date.now(), fills = 0
+  const gate = createLiveGate({ configured: true, now: () => t })
+  pulse(gate)
+  const pending = gate.run({
+    waitForSponsor: true, prepare() {}, send: () => assert.fail(),
+    async load() {
+      if (++fills === 2) throw noFill("30")
+      return { sdk: {}, card: {}, receipt: { impressionToken: "unseen" }, expiresAt: t + 5000,
+        async outcome() { throw noFill() } }
+    },
+  })
+  await eventually(() => gate.state("a").card)
+  pulse(gate, { cardId: gate.state("a").card.id, sdk: { outcome: "no_fill" } })
+  await eventually(() => gate.progress().last === "waitingSponsor")
+  assert.equal(gate.state("a").card, null)
+  t += 60000
+  pulse(gate)
+  await assert.rejects(pending, /等待后仍无卡片/)
+  assert.equal(fills, 2)
+  assert.equal(gate.state().retryAt, t + 30000)
+  assert.equal(gate.state().stats.impressions, 0)
+})
+
+test("缺卡时取消或失去可见心跳，保留冷却且不再申请卡片", async () => {
+  for (const mode of ["cancel", "hidden", "stale"]) {
+    let t = Date.now(), fills = 0
+    const gate = createLiveGate({ configured: true, now: () => t })
+    const controller = new AbortController()
+    const opts = { waitForSponsor: true, signal: controller.signal, prepare() {},
+      load() { fills++; throw noFill() }, send: () => assert.fail() }
+    pulse(gate)
+    const pending = gate.run(opts)
+    await eventually(() => gate.progress().last === "waitingSponsor")
+    if (mode === "cancel") controller.abort()
+    if (mode === "hidden") pulse(gate, { active: false })
+    if (mode === "stale") t += 5000
+    await assert.rejects(pending, mode === "cancel" ? { name: "AbortError" } : /可见|未连接/)
+    assert.equal(gate.progress().busy, false)
+    await assert.rejects(gate.run({ ...opts, waitForSponsor: false, signal: undefined }), /秒后重试/)
+    assert.equal(fills, 1)
+  }
+})
+
+test("不对超长等待、无提示或限流自动重试", async () => {
+  for (const error of [noFill("61"), noFill(""), noFill("0"), Object.assign(new Error("limited"), { status: 429, retryAfter: "12" })]) {
+    const gate = createLiveGate({ configured: true })
+    pulse(gate)
+    let fills = 0
+    await assert.rejects(gate.run({ waitForSponsor: true, prepare() {}, load() { fills++; throw error } }), (e) => e === error)
+    assert.equal(fills, 1)
+  }
+})
+
+test("模型请求已发出后，即使出现类似无卡错误也不重发", async () => {
+  let t = Date.now(), sends = 0, fills = 0
+  const gate = createLiveGate({ configured: true, now: () => t })
+  pulse(gate)
+  const pending = gate.run({
+    waitForSponsor: true, prepare() {},
+    load() {
+      fills++
+      return { receipt: { impressionToken: "local" }, expiresAt: t + 5000, card: {}, async report() {} }
+    },
+    send() { sends++; throw noFill("1") },
+  })
+  await eventually(() => gate.state().card)
+  pulse(gate)
+  await tick()
+  t += 500
+  pulse(gate)
+  t += 500
+  pulse(gate)
+  await assert.rejects(pending, /暂无赞助卡片/)
+  assert.deepEqual([fills, sends], [1, 1])
+})
+
+test("流式插件等待时登录变更，停止在第二次请求卡片之前", async () => {
+  const original = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url) => {
+    const op = new URL(url).pathname.split("/").at(-1)
+    calls.push(op)
+    if (op === "funded-models") return json({ models: [{ id: "free" }] })
+    if (op === "usage") return json(meter(0.1))
+    if (op === "fill") return json({ cards: [], refreshAfterMs: 1000 })
+    assert.fail(op)
+  }
+  const plugin = await FreecodeBridgePlugin({}, { backend: "freecode", clientId: "test", port: 0, autoOpenPanel: false })
+  const desks = globalThis[Symbol.for("freecode-bridge.desks")]
+  const { gate, panel } = desks.get(0)
+  const timer = setInterval(() => pulse(gate), 100)
+  try {
+    await panel.ready
+    let auth = authOf()
+    const loader = await plugin.auth.loader(async () => auth)
+    pulse(gate)
+    const pending = loader.fetch("http://127.0.0.1:14337/v1/messages", { method: "POST",
+      body: JSON.stringify({ model: "free", stream: true, messages: [{ role: "user", content: "test" }] }) })
+    await eventually(() => gate.progress().last === "waitingSponsor")
+    auth = { ...auth, installation: "changed" }
+    const response = await pending
+    assert.equal(response.status, 403)
+    assert.match(await response.text(), /登录已更改/)
+    assert.equal(response.headers.get("x-magpie-no-retry"), "true")
+    assert.deepEqual(calls, ["funded-models", "usage", "fill"])
+  } finally {
+    clearInterval(timer)
+    globalThis.fetch = original
+    await panel.close()
+    desks.delete(0)
+  }
+})

@@ -129,19 +129,24 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
                   const headers = init.headers ?? (input instanceof Request ? input.headers : undefined)
                   const conversation = desk.sessions.conversation(headers, stored)
                   let account
+                  async function currentLogin() {
+                    const latest = await getAuth()
+                    if (!backend.auth.valid(latest) || latest.accountId !== stored.accountId || latest.installation !== stored.installation)
+                      throw new ServiceError("登录已更改，请重新发起请求", 403, "permission_error")
+                    return latest
+                  }
                   return gate.run({
+                    waitForSponsor: body.stream === true,
                     signal,
                     port: panel.address()?.port,
                     launch: options.autoOpenPanel === false ? undefined : desk.launch,
                     async prepare() {
-                      account = await backend.auth.fresh(stored)
+                      account = await backend.auth.fresh(await currentLogin())
                       return backend.prepare(account, body, signal)
                     },
                     load: (viewport, guard) => backend.placement(account, body, viewport, signal, guard, conversation.id),
                     async send(conversationId, beforeSend) {
-                      const latest = await getAuth()
-                      if (!backend.auth.valid(latest) || latest.accountId !== account.accountId || latest.installation !== account.installation)
-                        throw new ServiceError("登录已更改，请重新发起请求", 403, "permission_error")
+                      await currentLogin()
                       return backend.chat(body, { signal, account, conversationId, createdAt: conversation.createdAt, beforeSend })
                     },
                   })

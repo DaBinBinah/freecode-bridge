@@ -296,8 +296,13 @@
       const reason = !live || shown ? (s.open ? "open" : s.reason) : "focus"
       const hint = reason !== "focus" ? reason : !s.busy ? "idle" : probe ? "covered" : "focus"
       const status = mediaError ? "media" : loginHint || s.resultState || hint
-      show(status === "limited" ? "quota" : status, status === "sent" || status === "open")
-      if ((status === "noFill" || status === "limited") && s.retryAt) {
+      show(status === "limited" ? "quota" : status === "waitingSponsor" ? "loading" : status, status === "sent" || status === "open")
+      if (status === "waitingSponsor" && s.retryAt) {
+        const seconds = Math.max(0, Math.ceil((s.retryAt - Date.now()) / 1000))
+        $("status").textContent = lang === "zh"
+          ? `暂无赞助卡片，${seconds} 秒后自动再申请一次。请保持窗口可见，无需重发消息。`
+          : `No sponsor card yet. Retrying once in ${seconds}s. Keep the panel visible. No need to resend.`
+      } else if ((status === "noFill" || status === "limited") && s.retryAt) {
         const seconds = Math.ceil((s.retryAt - Date.now()) / 1000)
         const limited = status === "limited"
         const zh = limited ? "freecode 暂时限制了请求" : "freecode 暂无赞助卡片"
