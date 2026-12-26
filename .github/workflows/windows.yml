@@ -1,0 +1,48 @@
+# 作者没有 Windows 电脑，每次推送后由 GitHub 在 Windows 上自动测试。
+# 只使用合成凭据和本机替身，不登录、不连接 freecode，也不请求广告。
+name: Windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: windows-2025
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Node.js 22
+            run: node --test "test/*.test.mjs"
+          - name: Bun（Magpie 自带版本）
+            run: npx --yes bun@1.5.0 test test/
+          - name: 赞助页面
+            run: node test/windows-panel.mjs
+    steps:
+      # 用户安装到的文件是 LF 换行，测试时保持一致。
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - run: ${{ matrix.run }}
+      - uses: actions/upload-artifact@v7
+        if: always() && matrix.name == '赞助页面'
+        with:
+          name: windows-panel
+          path: panel-*.png
+          if-no-files-found: ignore
+          retention-days: 7
