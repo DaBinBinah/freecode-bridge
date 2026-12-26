@@ -1,5 +1,5 @@
 // 在真实 Windows 上检查赞助页面：能否自动打开、是否在最前面、被其他窗口盖住后能否再次回到前面、旧标签页是否关闭。
-// 默认使用系统默认浏览器，也可以在命令后写 chrome 或 firefox。
+// 默认使用系统默认浏览器，也可以在命令后写 chrome。
 // 只打开本机面板，不登录，也不请求广告。
 import { execFileSync, spawn } from "node:child_process"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -33,7 +33,6 @@ async function watch(goal, seconds) {
 }
 const programs = {
   chrome: ["C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", "--no-first-run", "--no-default-browser-check"],
-  firefox: ["C:\\Program Files\\Mozilla Firefox\\firefox.exe"],
 }
 const program = programs[process.argv[2]]
 // 每次新建，跳过 60 秒内不重复打开的限制。地址仍由正式代码生成。

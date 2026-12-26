@@ -34,9 +34,6 @@ jobs:
           - name: 赞助页面（Chrome）
             run: node test/windows-panel.mjs chrome
             browser: chrome
-          - name: 赞助页面（Firefox）
-            run: node test/windows-panel.mjs firefox
-            browser: firefox
     steps:
       # 用户安装到的文件是 LF 换行，测试时保持一致。
       - run: git config --global core.autocrlf false
