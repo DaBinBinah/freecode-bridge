@@ -132,27 +132,6 @@ Muse Ember 由 freecode 决定是否提供。地区不支持或请求过多时�
 
 ![演示面板](https://raw.githubusercontent.com/DaBinBinah/freecode-bridge/main/docs/panel-zh.png)
 
-## 测试
-
-使用 Node.js 22 及以上版本。
-
-```sh
-npm ci
-npm run check
-npm test
-bun test test/
-```
-
-自动化测试只使用合成凭据和本机替身。不要把模拟展示发给线上广告服务。
-
-实现参考了 [dia-bridge](https://www.npmjs.com/package/dia-bridge) 的供应商结构、[Manarouter](https://github.com/RobertoTornel/Manarouter) 的授权和额度逻辑，以及 [SullensCR/freecode-bridge](https://github.com/SullensCR/freecode-bridge) 展示的 Messages 协议。后者未列出开源许可，本项目独立实现。插件宿主协议见 [Magpie 文档](https://usemagpie.ai/docs/plugins)。
-
-会话关联与活动额度展示参考了 [LuckerYan 的插件](https://github.com/LuckerYan/magpie-plugin-freecode)，请求排队和限流提示参考了 [ATRI 的插件](https://github.com/ATRI-1-I/magpie-freecode-auth)。0.2.0 继续参考了几个开源项目公开的思路和测试结论，代码均为独立实现。
-
-- 进度流和 Muse Ember 的请求标记，来自 [LuckerYan/magpie-plugin-freecode](https://github.com/LuckerYan/magpie-plugin-freecode)。
-- 图片输入，来自 [Jeffrey-done/opencode-freecode-auth](https://github.com/Jeffrey-done/opencode-freecode-auth)。
-- 并发名额、设备重新确认和内容过长提示，来自 [wjn6/opencode-freecode-auth](https://github.com/wjn6/opencode-freecode-auth)。
-
 ## Author
 
 Made with ❤️ by **DaBin**. Questions, bug reports and ideas are welcome. Say hi on [X](https://x.com/yedabinbinah) or [open an issue](https://github.com/DaBinBinah/freecode-bridge/issues).
