@@ -35,9 +35,14 @@ test("设备登录须主动确认，DPoP nonce、轮询退避、令牌轮换和�
     json({ access_token: "a", refresh_token: "r", expires_in: 10 }),
     json({ user: { id: "u" } }), json({ access_token: "next", refresh_token: "new", expires_in: 3600 }),
   ]
+  let clocks = 0
   const auth = createAuth({
     clientId: "test", sleep: async (ms) => waits.push(ms), client: { auth: { set: async (arg) => saved.push(arg) } },
     fetchImpl: async (url, init) => {
+      if (init.method === "HEAD") {
+        clocks++
+        return new Response(null, { status: 204 })
+      }
       seen.push({ url, init, proof: loadProof(init) })
       await tick()
       return replies.shift()
@@ -51,6 +56,7 @@ test("设备登录须主动确认，DPoP nonce、轮询退避、令牌轮换和�
   const login = await flow.callback()
   assert.equal(login.type, "success", login.error)
   assert.equal(login.accountId, "u")
+  assert.equal(clocks, 1)
   assert.deepEqual(waits, [2000, 2000, 7000])
   assert.equal(seen[1].proof.nonce, "n")
   assert.equal(seen[5].init.headers.authorization, "DPoP a")
@@ -123,12 +129,17 @@ test("普通卡片必须连续可见，展示回执确认之前不放行，不�
 test("真实后端替身联调：账号隔离、模型、额度、赞助、流式和非流式工具调用", async () => {
   const real = globalThis.fetch
   const calls = []
+  const turns = []
   let ratio = 0.2, fail = false, token = 0
   const tool = { type: "tool_use", id: "t", name: "temperature", input: { city: "Beijing" } }
   globalThis.fetch = async (url, init) => {
     const op = new URL(url).pathname.split("/").at(-1)
     const body = init.body && JSON.parse(init.body)
     const proof = loadProof(init)
+    if (op === "turn") {
+      turns.push({ ...body, header: calls.findLast((c) => c.op === "messages").init.headers["x-freecode-account-turn"] })
+      return new Response(null, { status: 204 })
+    }
     calls.push({ op, body, init, proof, url })
     if (op === "funded-models") return json({ models: [{ id: "from-server", label: "Live" }] })
     if (op === "usage") return json(meter(ratio))
@@ -221,6 +232,9 @@ test("真实后端替身联调：账号隔离、模型、额度、赞助、流�
     const other = await plugin.auth.loader(async () => ({ ...auth, accountId: "other" }))
     assert.equal((await chat({}, other.fetch)).status, 403)
     assert.equal(calls.filter((x) => x.op === "messages").length, 3)
+    assert.deepEqual(turns.map((t) => t.action), ["release", "release", "release"])
+    assert.ok(turns.every((t) => t.turn === t.header))
+    assert.equal(new Set(turns.map((t) => t.turn)).size, 3)
     for (const c of calls) {
       assert.equal(new URL(c.url).origin, "https://api.freecode.sh")
       assert.equal(c.init.headers.authorization, "DPoP access")
@@ -275,6 +289,7 @@ test("默认走设备登录，旧演示密钥不联网也不保留假模型，�
   for (const k of env) delete process.env[k]
   const calls = []
   globalThis.fetch = async (url, init) => {
+    if (init.method === "HEAD") return new Response(null, { status: 204 })
     calls.push({ url, init })
     if (url.endsWith("/device/code")) return json({ verification_uri: "https://freecode.sh/device", user_code: "ABC", device_code: "code" })
     return json({ models: [

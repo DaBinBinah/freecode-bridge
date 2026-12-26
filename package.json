@@ -1,6 +1,6 @@
 {
   "name": "freecode-bridge",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "DaBin (https://x.com/yedabinbinah)",
   "description": "Magpie / OpenCode 供应商插件，用自己的 freecode 账号在 Cherry Studio、Claude Code 等工具中使用实时模型，支持看图、流式对话、工具调用、额度查询和独立赞助面板。",
   "type": "module",
@@ -30,8 +30,8 @@
   "magpie": {
     "name": "Freecode Bridge",
     "summary": {
-      "zh": "非官方插件，账号风险自负。浏览器登录自己的 freecode 账号，实时获取模型和额度，支持看图、流式对话、工具调用和两条同时进行。赞助卡片独立显示，确认展示后发送请求。设备验证默认关闭。",
-      "en": "Unofficial. Use your own freecode account at your own risk. Sign in via browser for live models, usage, image input, streaming, tool calls and two parallel chats. Chat requires a confirmed sponsor card in a separate panel. Device verification is off by default."
+      "zh": "用自己的 freecode 账号免费使用 DeepSeek、Muse Ember，支持看图、流式对话、工具调用和额度查询。赞助卡片展示后才发送。非官方，账号风险自负。作者推特 @yedabinbinah",
+      "en": "Use your own freecode account for DeepSeek and Muse Ember: image input, streaming, tool calls and live usage. Chat needs a confirmed sponsor card. Unofficial, at your own risk. By @yedabinbinah on X"
     },
     "page": {
       "title": "Freecode Bridge",

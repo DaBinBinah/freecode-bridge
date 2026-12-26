@@ -69,6 +69,7 @@
     <a id="privacy" href="https://freecode.sh/privacy" target="_blank" rel="noreferrer"></a>
     <a id="choices" href="https://freecode.sh/account/settings#privacy-heading" target="_blank" rel="noreferrer"></a>
   </nav>
+  <p class="note"><span id="by"></span> DaBin · <a href="https://x.com/yedabinbinah" target="_blank" rel="noopener noreferrer"><span id="x"></span> @yedabinbinah</a> · <a href="https://github.com/DaBinBinah/freecode-bridge" target="_blank" rel="noopener noreferrer">GitHub</a></p>
 </main>
 <script>
 (() => {
@@ -85,7 +86,7 @@
       login: "请在供应商中选择浏览器登录，授权后重新获取模型。",
       legacy: "当前是旧版演示密钥。请在供应商中移除演示登录，然后用浏览器登录 freecode。",
       live: "使用你自己的 freecode 账号。赞助匹配可能使用部分请求文本。",
-      terms: "服务条款", privacy: "隐私政策", choices: "管理数据授权", ad: "赞助", visit: "了解更多",
+      by: "作者", x: "推特", terms: "服务条款", privacy: "隐私政策", choices: "管理数据授权", ad: "赞助", visit: "了解更多",
       sending: "展示已确认，正在等待模型响应…", sent: "模型已响应。",
       queued: "展示已确认，freecode 正在排队，请稍候…",
       switched: { region_unavailable: "在当前地区不可用", rate_limited: "当前请求过多", other: "暂时不可用" },
@@ -111,7 +112,7 @@
       login: "Sign in through the provider in your browser, then refresh models.",
       legacy: "Remove the old demo key from the provider and sign in to freecode in your browser.",
       live: "Use your own freecode account. Sponsor matching may use part of your prompt.",
-      terms: "Terms", privacy: "Privacy", choices: "Data preferences", ad: "Sponsored", visit: "Learn more",
+      by: "By", x: "X", terms: "Terms", privacy: "Privacy", choices: "Data preferences", ad: "Sponsored", visit: "Learn more",
       sending: "Impression confirmed. Waiting for the model…", sent: "The model responded.",
       queued: "Impression confirmed. Waiting in the freecode queue…",
       switched: { region_unavailable: "is not available in your region", rate_limited: "is over its request limit", other: "is unavailable" },
@@ -139,7 +140,7 @@
   $("resume").addEventListener("click", () => beat())
   for (const k of ["impressions", "admitted", "held"]) $(`l-${k}`).textContent = words[k]
 
-  for (const id of ["terms", "privacy", "choices"]) $(id).textContent = words[id]
+  for (const id of ["by", "x", "terms", "privacy", "choices"]) $(id).textContent = words[id]
   const show = (key, open) => {
     $("status").textContent = words[key] || words.lost
     $("status").classList.toggle("open", open)

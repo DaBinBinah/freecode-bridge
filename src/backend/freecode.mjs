@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto"
+import { setTimeout as delay } from "node:timers/promises"
 import { createAuth, ServiceError } from "../auth.mjs"
 import { PLUGIN_VERSION } from "../manifest.mjs"
 import { hasImage } from "../chat.mjs"
+import { holdLease } from "../lease.mjs"
 import { acceptsImages, applyBudget, modelLimits } from "../limits.mjs"
 import { PROGRESS_HEADER } from "../progress.mjs"
 import { checkedJSON } from "../reply.mjs"
@@ -11,6 +13,8 @@ const WORKSPACE = "/api/workspace"
 const ADS = WORKSPACE + "/monetization/"
 // 表示客户端会告诉用户“模型已被服务端切换”。没有这个标记时目录不列出 Muse Ember。
 const FALLBACK_HEADER = { "x-freecode-ember-fallback-v1": "1" }
+// 账号名额已满时，最多替用户等三次、合计半分钟。其他限流照旧交给用户决定。
+const CROWDED = { tries: 3, seconds: 4, total: 30 }
 const text = (s) => typeof s === "string" && s.trim()
 function link(value) {
   if (!value) return
@@ -77,6 +81,7 @@ function currentRequest(body) {
 
 export function createFreecodeBackend(options) {
   const auth = createAuth(options)
+  const sleep = options.sleep ?? delay
   const request = auth.request
   async function catalog(account, signal) {
     const data = await request(account, WORKSPACE + "/funded-models?launches=1", { signal, headers: FALLBACK_HEADER })
@@ -84,7 +89,8 @@ export function createFreecodeBackend(options) {
     // 模型列表和发送请求必须使用相同的可用性判断。
     return { ...data, models: data.models.filter((m) => text(m?.id) && m.enabled !== false && m.available !== false) }
   }
-  const usage = async (a, models, signal) => buildUsage(await request(a, WORKSPACE + "/usage?view=today", { signal }), models)
+  // 模型列表和额度互不依赖，同时读取，发消息前少等一次往返。
+  const readUsage = (account, signal) => request(account, WORKSPACE + "/usage?view=today", { signal })
   return {
     kind: "freecode", auth,
     async models(account, signal) {
@@ -95,18 +101,19 @@ export function createFreecodeBackend(options) {
       })
     },
     async usage(account, signal) {
-      return (await usage(account, await catalog(account, signal).catch(() => null), signal)).card
+      const [data, models] = await Promise.all([readUsage(account, signal), catalog(account, signal).catch(() => null)])
+      return buildUsage(data, models).card
     },
     async prepare(account, body, signal) {
       await auth.verifySession(account, signal)
-      const data = await catalog(account, signal)
+      const [data, used] = await Promise.all([catalog(account, signal), readUsage(account, signal)])
       const model = data.models.find((m) => m?.id === body.model)
       if (!model) throw new ServiceError("当前账号没有这个 freecode 模型", 404, "model_not_found")
       if (model.tool_call === false && body.tools?.length) throw new ServiceError("此模型不支持工具调用", 400, "invalid_request_error")
       if (!acceptsImages(model) && body.messages.some((m) => hasImage(m?.content)))
         throw new ServiceError("尚未确认此模型支持图片，请改用文本或换一个模型", 400, "invalid_request_error")
       applyBudget(body, modelLimits(model, options))
-      const quota = await usage(account, data, signal)
+      const quota = buildUsage(used, data)
       return { model: { id: model.id, name: text(model.label) || text(model.name) || model.id }, card: quota.card, check: () => quota.check(body.model) }
     },
     async placement(account, body, viewport, signal, beforeSend, conversationId = randomUUID()) {
@@ -145,24 +152,51 @@ export function createFreecodeBackend(options) {
     },
     async chat(body, { account, signal, beforeSend, conversationId, createdAt, onProgress }) {
       const stream = body.stream === true
+      const turn = randomUUID()
+      const lease = (action) => void request(account, WORKSPACE + "/account-slots/turn", { body: { turn, action }, raw: true, timeout: 5000 })
+        .then((res) => res.body?.cancel()).catch(() => {}) // 归还失败时名额会自行过期
       const send = () => request(account, WORKSPACE + "/inference/v1/messages", {
         body, stream, raw: true, signal, beforeSend, onProgress, timeout: 600_000,
         headers: { "anthropic-version": "2023-06-01", "x-freecode-surface": "desktop", "x-freecode-conversation": conversationId,
-          "x-freecode-conversation-created-at": String(createdAt ?? Date.now()), ...FALLBACK_HEADER, ...(stream && PROGRESS_HEADER) },
+          "x-freecode-conversation-created-at": String(createdAt ?? Date.now()), "x-freecode-account-turn": turn, ...FALLBACK_HEADER, ...(stream && PROGRESS_HEADER) },
       })
-      const res = await send().catch(async (error) => {
+      const verified = () => send().catch(async (error) => {
         // 设备登记会过期。用户已同意设备验证时，重新确认一次同一账号和真实设备，再发送这条还没被受理的请求。
         if (error.code !== "device_verification_required" || !auth.sendsDevice(account)) throw error
         await auth.verifySession(account, signal, true)
         return send()
       })
-      const type = stream ? "text/event-stream" : "application/json"
-      if (res.status !== 200 || !res.headers.get("content-type")?.startsWith(type)) {
-        await res.body?.cancel()
-        throw new ServiceError("freecode 返回了不支持的对话格式")
+      async function admitted() {
+        let crowded, waited = 0
+        for (let tries = 0; ; tries++) {
+          try {
+            return await verified()
+          } catch (error) {
+            // 等待期间赞助卡片过期或窗口被关闭时，如实报告最初的原因。
+            if (crowded && error.type === "sponsor_card_required") throw crowded
+            const seconds = Number(error.retryAfter ?? CROWDED.seconds)
+            waited += seconds
+            if (!error.crowded || tries >= CROWDED.tries || waited > CROWDED.total) throw error
+            crowded = error
+            onProgress?.({ queued: true })
+            await sleep(seconds * 1000, undefined, { signal })
+          }
+        }
       }
-      const content = stream ? res.body : await checkedJSON(res, body.max_tokens)
-      return new Response(content, { headers: { "content-type": type, "cache-control": "no-store" } })
+      try {
+        const res = await admitted()
+        const type = stream ? "text/event-stream" : "application/json"
+        if (res.status !== 200 || !res.headers.get("content-type")?.startsWith(type)) {
+          await res.body?.cancel()
+          throw new ServiceError("freecode 返回了不支持的对话格式")
+        }
+        const content = stream ? holdLease(res.body, lease) : await checkedJSON(res, body.max_tokens)
+        if (!stream) lease("release")
+        return new Response(content, { headers: { "content-type": type, "cache-control": "no-store" } })
+      } catch (error) {
+        lease("release")
+        throw error
+      }
     },
   }
 }

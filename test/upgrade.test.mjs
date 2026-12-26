@@ -137,6 +137,7 @@ test("设备登记过期时只用原账号和真实设备重新确认一次，�
     const backend = createBackend("freecode", { clientId: "test", readDeviceId: async () => "12345678-1234-1234-1234-123456789ABC",
       fetchImpl: async (url, init) => {
         const op = new URL(url).pathname.split("/").at(-1)
+        if (op === "turn") return new Response(null, { status: 204 })
         ops.push([op, init.headers["x-freecode-machine-identity"]])
         if (op === "get-session") return json({ user: { id: user } })
         return rejections-- > 0 ? json({ code: "device_verification_required" }, 403) : wire('{"queued":false}\n' + head() + SSE)
