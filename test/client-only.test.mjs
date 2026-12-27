@@ -11,7 +11,10 @@ const SSE = 'event: content_block_delta\ndata: {"type":"content_block_delta","de
 const authOf = () => ({ type: "oauth", clientId: "test", installation: "install", accountId: "own", confirmed: true, refresh: "r", access: "a",
   dpopKey: generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ format: "jwk" }), expires: Date.now() + 3600000 })
 
-test("只接受官方客户端时说明原因并暂停，不再加载赞助，不冒充官方客户端，恢复后照常对话", async () => {
+test("只接受官方客户端时说明原因并暂停，不再加载赞助，不冒充官方客户端，恢复后照常对话", async t => {
+  const realNow = Date.now
+  let offset = 0
+  t.mock.method(Date, "now", () => realNow() + offset)
   const original = globalThis.fetch
   const count = { fill: 0, messages: 0 }
   let gated = true
@@ -58,10 +61,22 @@ test("只接受官方客户端时说明原因并暂停，不再加载赞助，�
     assert.equal(desk.gate.state().resultState, "clientOnly")
 
     gated = false
-    desk.clientOnly.until = Date.now()
+    assert.equal(desk.gate.state().card, null)
+    assert.equal(desk.gate.state().reason, "clientOnly")
+    assert.equal(desk.gate.state().stats.impressions, 1)
+    assert.equal(desk.gate.state().open, false)
+    const until = desk.gate.progress().retryAt
+    assert.ok(until > Date.now() + 29 * 60000)
+    offset = until - Date.now() - 5000
+    const paused = await ask()
+    assert.equal(paused.status, 403)
+    assert.match((await paused.json()).error.message, /约 1 分钟后/)
+    assert.deepEqual(count, { fill: 1, messages: 1 })
+    offset += 6000
     const back = await ask()
     assert.equal(back.status, 200)
     assert.match(await back.text(), /你好/)
+    assert.equal(desk.gate.progress().retryAt, undefined)
     assert.deepEqual(count, { fill: 2, messages: 2 })
   } finally {
     clearInterval(timer)

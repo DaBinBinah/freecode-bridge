@@ -130,9 +130,9 @@ final class Panel: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
             // Restore and raise the card without taking keyboard focus.
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.orderFrontRegardless()
-        } else if state == "done" {
+        } else if state == "done" || state == "clientOnly" {
             closing?.invalidate()
-            closing = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { _ in NSApp.terminate(nil) }
+            closing = Timer.scheduledTimer(withTimeInterval: state == "clientOnly" ? 20 : 4, repeats: false) { _ in NSApp.terminate(nil) }
         }
     }
 
@@ -142,7 +142,14 @@ final class Panel: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDe
         if let target = action.targetFrame, !target.isMainFrame || url == home {
             decisionHandler(.allow)
         } else {
-            if url.scheme == "https" && (action.navigationType == .linkActivated || action.targetFrame == nil) {
+            // Only an explicit main-frame click can launch Desktop. Never pass chat or project data.
+            if action.navigationType == .linkActivated, action.sourceFrame.isMainFrame, webView.url == home,
+               url.absoluteString == "https://freecode.sh/download#open-desktop",
+               let desktop = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "sh.freecode.desktop") {
+                NSWorkspace.shared.openApplication(at: desktop, configuration: .init()) { _, error in
+                    if error != nil { NSWorkspace.shared.open(url) }
+                }
+            } else if url.scheme == "https" && (action.navigationType == .linkActivated || action.targetFrame == nil) {
                 NSWorkspace.shared.open(url)
             }
             decisionHandler(.cancel)

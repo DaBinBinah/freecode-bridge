@@ -2,6 +2,10 @@
 //
 // 面板每秒报一次「我看得见 / 看不见」。可见时长由这里按两次心跳的间隔累计，
 // 页面不能自己报一个时长，所以没有显示就不会产生展示记录。
+import { ServiceError } from "./errors.mjs"
+
+const CLIENT_ONLY_PAUSE = 30 * 60_000
+
 export const RULES = {
   minViewMs: 1000, // 卡片累计可见多久才算一次展示
   heartbeatMs: 1000, // 面板心跳间隔
@@ -92,7 +96,7 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
   const stats = { impressions: 0, admitted: 0, held: 0 }
   const reported = new Map()
   let loginState = "login", resultState, model, requestId = 0, retryAt = 0, thinkingSince = 0
-  let queued = false, switched
+  let queued = false, switched, clientOnlyError
   // 心跳和可见时长不受系统校时影响，绝对过期时间仍使用服务端时间戳。
   const elapsed = now === Date.now ? () => performance.now() : now
   const heartbeatMs = 250
@@ -101,6 +105,7 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
   const active = () => panel && elapsed() - panel.at <= staleMs && panel.active
   const blocked = () => {
     if (!configured) return "config"
+    if (clientOnlyError && retryAt > now()) return "clientOnly"
     if (!panel || elapsed() - panel.at > staleMs) return "closed"
     if (!active()) return "focus"
     if (!current) return busy ? "loading" : "idle"
@@ -168,6 +173,14 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
   async function run({ prepare, load, send, signal, launch, port, waitForSponsor = false }) {
     if (busy) throw sponsorError("busy")
     const remaining = retryAt - now()
+    // 对话权限与赞助卡片无关。暂停期间不打开浮窗，也不进入等卡或限流重试。
+    if (clientOnlyError && remaining > 0) {
+      stats.held++
+      const minutes = Math.ceil(remaining / 60_000)
+      const message = `${clientOnlyError.message}本次没有加载赞助，也没有发送。约 ${minutes} 分钟后，可发起新请求重新检查。`
+      throw Object.assign(new ServiceError(message, 403, clientOnlyError.type), { code: clientOnlyError.code })
+    }
+    clientOnlyError = undefined
     const resume = waitForSponsor && resultState !== "limited" && remaining > 0 && remaining <= 60_000
     if (remaining > 0 && !resume) {
       const seconds = Math.ceil(remaining / 1000)
@@ -285,7 +298,13 @@ export function createLiveGate({ configured, now = Date.now } = {}) {
       resultState = error.panelReason || (error.code === "device_verification_required" ? "device"
         : error.status === 401 ? "login" : limited ? "limited" : [402, 429].includes(error.status) ? "quota"
         : resultState === "sending" ? "rejected" : error.type === "sponsor_card_required" ? "failed" : "stopped")
-      if (current === item && !item?.confirmed) current = undefined
+      if (resultState === "clientOnly") {
+        // 已经确认的展示仍保留计数，拒绝后撤下卡片和所有待发送状态。
+        clientOnlyError = error
+        retryAt = now() + CLIENT_ONLY_PAUSE
+        current = switched = undefined
+        queued = false
+      } else if (current === item && !item?.confirmed) current = undefined
       throw error
     } finally {
       busy = false

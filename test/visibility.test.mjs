@@ -121,3 +121,22 @@ test("自动打开新页面后关闭旧的自动页面，保留手动打开的�
   await open("new", "?lang=zh&theme=light&auto=1")
   assert.deepEqual(closed, ["old"], "正在使用的页面不能被关闭")
 })
+
+test("官方客户端限制会撤下旧赞助，提供官方入口并区分重查与自动重发", async () => {
+  const ui = await panel({ postMessage: () => true })
+  const node = id => ui.nodes.get(id)
+  assert.equal(node("official").hidden, true)
+  Object.assign(ui.state, { busy: false, card: null, resultState: "clientOnly", retryAt: Date.now() + 30 * 60000 })
+  await ui.beat()
+  assert.equal(node("card").hidden, true)
+  assert.equal(node("official").hidden, false)
+  assert.match(node("desktop").textContent, /打开 freecode 桌面版/)
+  assert.match(node("status").textContent, /403.*官方客户端.*无需重新登录/)
+  assert.match(node("recheck").textContent, /30 分钟.*不会自动重发/)
+  ui.state.retryAt = Date.now() - 1
+  await ui.beat()
+  assert.doesNotMatch(node("recheck").textContent, /分钟/)
+  ui.state.resultState = "sent"
+  await ui.beat()
+  assert.equal(node("official").hidden, true)
+})

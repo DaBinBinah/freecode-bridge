@@ -50,6 +50,13 @@
 <main>
   <header><h1><img src="__PROVIDER_ICON__" alt="" width="32" height="32">Freecode Bridge</h1><p class="note" id="note"></p><strong id="model" hidden></strong><p class="note" id="switched" hidden></p></header>
   <div class="status" id="status" role="status"></div>
+  <section id="official" hidden>
+    <nav>
+      <a id="desktop" href="https://freecode.sh/download#open-desktop" target="_blank" rel="noopener noreferrer"></a>
+      <a id="web" href="https://freecode.sh/app" target="_blank" rel="noopener noreferrer"></a>
+    </nav>
+    <p class="note" id="recheck"></p>
+  </section>
   <button id="resume" class="cta" type="button" hidden></button>
   <section class="sponsor" id="card" hidden>
     <div class="label"><span id="tag"></span><img id="icon" alt="" width="18" height="18" hidden><span id="sponsor"></span></div>
@@ -92,7 +99,8 @@
       switched: { region_unavailable: "在当前地区不可用", rate_limited: "当前请求过多", other: "暂时不可用" },
       thinking: "模型正在思考…", empty: "模型没有写出正文。请查看调用工具中的提示。",
       device: "freecode 要求验证设备。请在登录时查看设备授权选项。",
-      clientOnly: "freecode 现在只接受官方客户端的对话请求，插件已暂停发送，不再加载赞助。",
+      clientOnly: "freecode 拒绝了这次对话（403），目前只接受官方客户端的请求。无需重新登录。",
+      desktop: "打开 freecode 桌面版", download: "下载 freecode 桌面版", web: "打开网页版",
       rejected: "赞助展示已确认，模型请求失败。请查看调用工具中的错误提示。", stopped: "请求已停止。请查看调用工具中的错误提示。",
       focusLost: "请求已停止。请让赞助卡片重新可见后重试。",
       resume: "点击此处，让窗口回到前台", noFill: "freecode 暂时没有可展示的赞助卡片，请稍后再试。",
@@ -119,7 +127,8 @@
       switched: { region_unavailable: "is not available in your region", rate_limited: "is over its request limit", other: "is unavailable" },
       thinking: "The model is thinking…", empty: "The model wrote no answer. Check the message in your chat.",
       device: "Device verification required. Check the device options when signing in.",
-      clientOnly: "Freecode now accepts chats only from its official apps. Requests and sponsor cards are paused.",
+      clientOnly: "Freecode declined this chat (403). Only official apps can send chats. No need to sign in again.",
+      desktop: "Open freecode Desktop", download: "Download freecode Desktop", web: "Open web app",
       rejected: "Impression confirmed. Model request failed. Check the error in your chat.", stopped: "Request stopped. Check the error in your chat.",
       focusLost: "Request stopped. Make the sponsor card visible and retry.",
       resume: "Click here to focus this panel", noFill: "No sponsor card available. Please try again later.",
@@ -153,6 +162,8 @@
   let covered = "" // 浮窗说明的不可见原因，只有类别，不含其他窗口的信息
   let inView = false, observer, clicked = false, usageKey, mediaError = false
   const probe = window.webkit?.messageHandlers?.sponsorVisible
+  $("desktop").textContent = probe ? words.desktop : words.download
+  $("web").textContent = words.web
   const active = () => document.visibilityState === "visible" && (!live || !!probe || document.hasFocus())
   async function onScreen(seen) {
     covered = ""
@@ -295,7 +306,7 @@
       const state = [s.requestId, s.busy, s.card?.id].join("/")
       if (s.requestId && state !== windowState) {
         windowState = state
-        window.webkit?.messageHandlers?.sponsorWindow?.postMessage(s.busy ? "active" : "done")
+        window.webkit?.messageHandlers?.sponsorWindow?.postMessage(s.busy ? "active" : s.resultState === "clientOnly" ? "clientOnly" : "done")
       }
       every = s.heartbeatMs || every
       live = s.demo === false
@@ -325,6 +336,13 @@
       const reason = !live || shown ? (s.open ? "open" : s.reason) : "focus"
       const hint = reason !== "focus" ? reason : !s.busy ? "idle" : probe ? "covered" : "focus"
       const status = mediaError ? "media" : loginHint || s.resultState || hint
+      $("official").hidden = status !== "clientOnly"
+      if (status === "clientOnly") {
+        const minutes = Math.ceil((s.retryAt - Date.now()) / 60000)
+        $("recheck").textContent = lang === "zh"
+          ? (minutes > 0 ? `插件已暂停发送。约 ${minutes} 分钟后可用新请求重新检查权限。` : "可用新请求重新检查权限。") + "原消息不会自动重发或转交。"
+          : (minutes > 0 ? `Requests paused. Send a new request in about ${minutes} min to check access again.` : "Send a new request to check access again.") + " Your message will not be resent or forwarded."
+      }
       const why = ["covered", "focusLost"].includes(status) && words.why[covered]
       show(status === "limited" ? "quota" : status === "waitingSponsor" ? "loading" : status === "sending" && s.queued ? "queued" : status, ["sent", "thinking", "open"].includes(status))
       if (why) $("status").textContent = why
