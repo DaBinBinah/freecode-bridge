@@ -1,4 +1,8 @@
 {
+  "author": "DaBin (https://x.com/yedabinbinah)",
+  "bugs": {
+    "url": "https://github.com/DaBinBinah/freecode-bridge/issues"
+  },
   "description": "magpie/OpenCode provider plugin for freecode (freecode.sh): browser sign-in, funded models over the desktop inference surface",
   "engines": {
     "node": ">=18"
@@ -14,14 +18,20 @@
     "LICENSE"
   ],
   "keywords": [
-    "opencode",
-    "opencode-plugin",
     "magpie",
     "magpie-plugin",
-    "freecode"
+    "opencode",
+    "opencode-plugin",
+    "freecode",
+    "freecode-bridge"
   ],
   "license": "MIT",
   "magpie": {
+    "name": "Freecode Bridge",
+    "summary": {
+      "zh": "用自己的 freecode 账号在 Magpie 里免费用 DeepSeek 4.1 Flash、Muse Ember、Gemini Helium，支持设备码登录、流式对话、工具调用和额度查询。非官方插件，账号风险自负。作者推特 @yedabinbinah",
+      "en": "Use your own freecode account in Magpie for DeepSeek 4.1 Flash, Muse Ember and Gemini Helium: device-code sign-in, streaming, tool calls and usage. Unofficial, at your own risk. By @yedabinbinah on X"
+    },
     "maxConcurrency": 2
   },
   "main": "./index.mjs",

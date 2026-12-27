@@ -1,4 +1,13 @@
-# freecode-bridge
+<p align="center">
+  <img src="https://raw.githubusercontent.com/DaBinBinah/freecode-bridge/main/page/icon.png" width="96" height="96" alt="Freecode Bridge">
+</p>
+<h1 align="center">Freecode Bridge</h1>
+
+<p align="center">
+  <a href="https://x.com/yedabinbinah"><img src="https://img.shields.io/badge/Follow-%40yedabinbinah-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @yedabinbinah on X"></a>
+  <a href="https://github.com/DaBinBinah"><img src="https://img.shields.io/badge/GitHub-DaBinBinah-181717?style=for-the-badge&logo=github&logoColor=white" alt="GitHub DaBinBinah"></a>
+</p>
+<p align="center">👋 作者 <b>DaBin</b>，欢迎在 X（推特）关注我，第一时间获取插件更新，也欢迎交流和反馈！</p>
 
 把 [freecode](https://freecode.sh) 的免费模型接成 [magpie](https://github.com) / OpenCode
 供应商插件，经 magpie 网关供 Claude Code、DSH、Codex、Hermes 等编程程序使用。
@@ -139,6 +148,15 @@ node test/translate.test.mjs   # 翻译层 / DPoP / 指纹单测
 - 每日额度只显示百分比（上游 `/api/workspace/usage` 的 usedRatio），插件在 magpie 里显示每日额度与 Gemini 促销额度的已用百分比和重置时间。
 - 数据授权：freecode 账号的 Data licensing 默认开启，建议在
   freecode 设置里关闭后再用插件跑真实代码。
+
+## Author
+
+Made with ❤️ by **DaBin**. Questions, bug reports and ideas are welcome. Say hi on [X](https://x.com/yedabinbinah) or [open an issue](https://github.com/DaBinBinah/freecode-bridge/issues).
+
+- GitHub · [@DaBinBinah](https://github.com/DaBinBinah)
+- X (Twitter) · [@yedabinbinah](https://x.com/yedabinbinah)
+
+作者 **DaBin**，欢迎在 GitHub 或 X（推特）上找我反馈问题、交流想法，我会持续更新。也可以直接[提 issue](https://github.com/DaBinBinah/freecode-bridge/issues)。如果这个项目帮到了你，欢迎点个 ⭐。
 
 ## License
 
