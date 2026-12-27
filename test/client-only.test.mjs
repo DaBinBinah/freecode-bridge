@@ -94,6 +94,8 @@ test("活动额度读取太慢时，额度卡片在 8 秒内先显示每日额�
     limits.push(ms)
     return original.call(AbortSignal, ms / 100)
   }
+  // AbortSignal.timeout 的计时器不阻止进程退出，这里也没有真实连接，需要自己保持运行。
+  const alive = setInterval(() => {}, 1000)
   try {
     const backend = createBackend("freecode", { fetchImpl: (url, init) => url.includes("/usage")
       ? Promise.resolve(json({ usage: { today: { usedRatio: 0.25 } } }))
@@ -102,6 +104,7 @@ test("活动额度读取太慢时，额度卡片在 8 秒内先显示每日额�
     assert.deepEqual(card.windows.map((w) => w.display), ["剩余 75%"])
     assert.deepEqual(limits, [8000, 8000])
   } finally {
+    clearInterval(alive)
     AbortSignal.timeout = original
   }
 })
