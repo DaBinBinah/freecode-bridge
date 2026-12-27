@@ -308,7 +308,7 @@ test("默认走设备登录，旧演示密钥不联网也不保留假模型，�
     const info = config.provider[provider]
     assert.equal(info.name, "Freecode Bridge")
     assert.deepEqual(info.models, {})
-    assert.deepEqual(plugin.auth.methods.map((x) => x.type), ["oauth"])
+    assert.deepEqual(plugin.auth.methods.map((x) => x.type), ["oauth", "oauth"])
     const legacy = { type: "api", key: "demo" }
     assert.deepEqual(await plugin.provider.models(info), {})
     assert.deepEqual(await plugin.provider.models(info, { auth: legacy }), {})

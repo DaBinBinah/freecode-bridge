@@ -19,6 +19,7 @@ const ACCOUNT = {
   vpn_blocked: "freecode 拒绝了当前的 VPN 或代理线路，请关闭 VPN 或换一条线路后重试。",
   invalid_dpop_proof: "freecode 无法核对登录签名。请在系统设置里打开自动校准时间，再重新登录。",
   clock_skew: "电脑时间和 freecode 服务器对不上。请在系统设置里打开自动校准时间后重试。",
+  desktop_client_required: "freecode 现在只接受官方客户端的对话请求，第三方插件暂时不能对话。这不是登录或网络问题，重新登录也没有用。请先使用官方客户端 https://freecode.sh/download ，或换用其他供应商。",
 }
 
 export function explain(status, code = "") {

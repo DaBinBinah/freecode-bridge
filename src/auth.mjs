@@ -55,6 +55,9 @@ async function failure(res) {
     error.code = code
     return error
   }
+  // 服务端只放行官方客户端。如实说明并交给上层暂停，不冒充官方客户端再试。
+  if (code === "desktop_client_required")
+    return Object.assign(new ServiceError(`${explain(res.status, code)}（${code}）`, 403, "permission_error"), { code, panelReason: "clientOnly" })
   // 账号名额已满时请求没有被受理，稍等即可再发。额度类的 429 不属于这种情况。
   const crowded = res.status === 429 && (/concurren|slot/i.test(code) || /\bruns? (?:are|is) busy\b/i.test(data?.message ?? data?.error?.message ?? data?.error))
   const reason = explain(res.status, crowded ? "slot" : code)
@@ -173,7 +176,8 @@ export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = g
     body: new URLSearchParams({ client_id: clientId, ...params }), signal,
   })
 
-  async function authorize(inputs, { signal } = {}) {
+  // manual 表示不自动打开浏览器，由用户把链接粘贴到自己想用的浏览器。
+  async function authorize(inputs, { signal } = {}, manual = false) {
     if (!clientId) throw new ServiceError("请配置 freecode 提供给此插件的 OAuth clientId。", 400)
     if (inputs?.terms !== "confirmed") throw new ServiceError("请先阅读并接受 freecode 条款，在官方账户设置中自行选择数据授权。", 400)
     const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ format: "jwk" })
@@ -192,7 +196,8 @@ export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = g
     const deadline = AbortSignal.timeout(Math.min(900, Math.max(1, Number(device.expires_in) || 900)) * 1000)
     return {
       url: url.href, method: "auto",
-      instructions: `请在 freecode 网页核对设备码 ${device.user_code} 并授权。数据授权设置：${PRIVACY}`,
+      ...(manual && { opened: true }),
+      instructions: `${manual ? `请复制这个链接，在你想用的浏览器里打开：${url.href} 。然后` : "请"}在 freecode 网页核对设备码 ${device.user_code} 并授权。数据授权设置：${PRIVACY}`,
       async callback(_code, context = {}) {
         const abort = AbortSignal.any([signal, context.signal, deadline].filter(Boolean))
         let interval = Math.max(1, Number(device.interval) || 5), dropped = 0
@@ -318,16 +323,20 @@ export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = g
       pendingSaves.set(a.refresh, saveOnce().finally(() => pendingSaves.delete(a.refresh)))
     return pendingSaves.get(a.refresh)
   }
+  const prompts = [{
+    type: "select", key: "terms",
+    message: `非官方插件，使用 ${clientId} 进行设备授权。请阅读 https://freecode.sh/terms 和 https://freecode.sh/privacy 。请在 ${PRIVACY} 自行选择数据许可及广告分享。赞助匹配可能使用当前请求的部分文本。`,
+    options: [{ label: "暂不授权，取消登录", value: "cancel" }, { label: "已接受条款并在官网选择数据选项，继续登录", value: "confirmed" }],
+  }, {
+    type: "select", key: "device",
+    message: "模型可能要求设备验证。是否读取本机一个设备标识（Mac 硬件 UUID、Windows MachineGuid 或 Linux machine-id）？只向 freecode 发送可关联此设备的稳定哈希，用于会话与对话验证。",
+    options: [{ label: "不发送，模型可能不可用", value: "deny" }, { label: "允许在本机计算并发送设备哈希", value: "allow" }],
+  }]
   return { valid, fresh, request, sendsDevice, verifySession, hooks: {
     single: true, rotating: true, refresh, refreshLead: LEAD,
-    methods: [{ type: "oauth", label: "使用 freecode 浏览器登录", authorize, prompts: [{
-      type: "select", key: "terms",
-      message: `非官方插件，使用 ${clientId} 进行设备授权。请阅读 https://freecode.sh/terms 和 https://freecode.sh/privacy 。请在 ${PRIVACY} 自行选择数据许可及广告分享。赞助匹配可能使用当前请求的部分文本。`,
-      options: [{ label: "暂不授权，取消登录", value: "cancel" }, { label: "已接受条款并在官网选择数据选项，继续登录", value: "confirmed" }],
-    }, {
-      type: "select", key: "device",
-      message: "模型可能要求设备验证。是否读取本机一个设备标识（Mac 硬件 UUID、Windows MachineGuid 或 Linux machine-id）？只向 freecode 发送可关联此设备的稳定哈希，用于会话与对话验证。",
-      options: [{ label: "不发送，模型可能不可用", value: "deny" }, { label: "允许在本机计算并发送设备哈希", value: "allow" }],
-    }] }],
+    methods: [
+      { type: "oauth", label: "使用 freecode 浏览器登录", authorize, prompts },
+      { type: "oauth", label: "复制链接登录（自己选择浏览器）", authorize: (inputs, context) => authorize(inputs, context, true), prompts },
+    ],
   } }
 }

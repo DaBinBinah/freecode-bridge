@@ -53,6 +53,10 @@ const queuedReply = (model, seconds) => jsonError(503,
   `${model} 正在排队（queued），本次没有发送。freecode 每次对话都要先展示一张赞助卡片，下一张约 ${seconds} 秒后才有。一次测试多个模型时只有一个能马上测到，其余的请稍后单独测试。`,
   "overloaded_error", { "X-Magpie-Sign-In": "kept", "retry-after": String(seconds) })
 
+// 服务端只放行官方客户端时，每条请求都会在看完赞助之后才被拒绝。
+// 暂停期间直接说明原因，不加载赞助。到时间后放行一条，确认 freecode 是否已经恢复。
+const CLIENT_ONLY_PAUSE = 30 * 60_000
+
 const presentError = (e) => e instanceof ServiceError || e?.type === "sponsor_card_required" ? e.message : "freecode 请求失败，请检查登录和网络"
 
 export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
@@ -143,6 +147,11 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
                 bind(stored)
                 if (desk.verification?.installation === stored.installation && desk.verification.until > Date.now())
                   throw desk.verification.error
+                if (desk.clientOnly?.until > Date.now()) {
+                  const { error, until } = desk.clientOnly
+                  const minutes = Math.ceil((until - Date.now()) / 60_000)
+                  throw Object.assign(new ServiceError(`${error.message}本次没有加载赞助，也没有发送。约 ${minutes} 分钟后会再确认一次。`, 403, error.type), { code: error.code })
+                }
                 const conversation = desk.sessions.conversation(headers, stored)
                 let account
                 async function currentLogin() {
@@ -163,7 +172,13 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
                   load: (viewport, guard) => backend.placement(account, body, viewport, signal, guard, conversation.id),
                   async send(conversationId, beforeSend) {
                     await currentLogin()
-                    return backend.chat(body, { signal, account, conversationId, createdAt: conversation.createdAt, beforeSend, onProgress: gate.note })
+                    try {
+                      return await backend.chat(body, { signal, account, conversationId, createdAt: conversation.createdAt, beforeSend, onProgress: gate.note })
+                    } catch (error) {
+                      // 立刻记下，排在后面的请求就不会再去加载赞助。
+                      if (error.panelReason === "clientOnly") desk.clientOnly = { until: Date.now() + CLIENT_ONLY_PAUSE, error }
+                      throw error
+                    }
                   },
                 })
               }

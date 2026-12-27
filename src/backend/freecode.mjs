@@ -15,6 +15,8 @@ const ADS = WORKSPACE + "/monetization/"
 const FALLBACK_HEADER = { "x-freecode-ember-fallback-v1": "1" }
 // 账号名额已满时，最多替用户等三次、合计半分钟。其他限流照旧交给用户决定。
 const CROWDED = { tries: 3, seconds: 4, total: 30 }
+// 宿主刷新额度卡片时不会等太久。活动额度读得慢时先显示每日额度，不让整张卡片超时。
+const CARD_TIMEOUT = 8000
 const text = (s) => typeof s === "string" && s.trim()
 function link(value) {
   if (!value) return
@@ -83,14 +85,14 @@ export function createFreecodeBackend(options) {
   const auth = createAuth(options)
   const sleep = options.sleep ?? delay
   const request = auth.request
-  async function catalog(account, signal) {
-    const data = await request(account, WORKSPACE + "/funded-models?launches=1", { signal, headers: FALLBACK_HEADER })
+  async function catalog(account, signal, timeout) {
+    const data = await request(account, WORKSPACE + "/funded-models?launches=1", { signal, timeout, headers: FALLBACK_HEADER })
     if (!Array.isArray(data?.models)) throw new ServiceError("freecode 模型列表格式无效")
     // 模型列表和发送请求必须使用相同的可用性判断。
     return { ...data, models: data.models.filter((m) => text(m?.id) && m.enabled !== false && m.available !== false) }
   }
   // 模型列表和额度互不依赖，同时读取，发消息前少等一次往返。
-  const readUsage = (account, signal) => request(account, WORKSPACE + "/usage?view=today", { signal })
+  const readUsage = (account, signal, timeout) => request(account, WORKSPACE + "/usage?view=today", { signal, timeout })
   return {
     kind: "freecode", auth,
     async models(account, signal) {
@@ -101,7 +103,7 @@ export function createFreecodeBackend(options) {
       })
     },
     async usage(account, signal) {
-      const [data, models] = await Promise.all([readUsage(account, signal), catalog(account, signal).catch(() => null)])
+      const [data, models] = await Promise.all([readUsage(account, signal, CARD_TIMEOUT), catalog(account, signal, CARD_TIMEOUT).catch(() => null)])
       return buildUsage(data, models).card
     },
     async prepare(account, body, signal) {
