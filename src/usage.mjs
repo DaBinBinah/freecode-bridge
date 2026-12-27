@@ -12,20 +12,33 @@ function meter(name, pool) {
   }
 }
 
-export function buildUsage(data, catalog) {
+function readMeters(data, catalog) {
   const daily = meter("每日额度", data?.usage?.today)
-  if (!daily) throw new ServiceError("没有读到有效的 freecode 每日额度")
-  const windows = [{ ...daily, free: true, span: 86400 }]
+  const windows = daily ? [{ ...daily, free: true, span: 86400 }] : []
   const promotions = new Map()
   for (const pool of [catalog?.promotion, catalog?.astraPromotion]) {
-    if (!pool?.model || promotions.has(pool.model)) continue
-    const row = meter(pool.label || pool.model, pool)
+    if (!pool || promotions.has(pool.model)) continue
+    const row = meter(pool.label || pool.model || "活动额度", pool)
     if (!row) continue
-    promotions.set(pool.model, { row, unavailable: pool.available === false })
-    windows.push({ ...row, model: pool.model, free: true, ...(pool.available === false && { aside: true }) })
+    // 没有模型标识的活动只展示，不用于判断某个模型能否发送。
+    if (pool.model) promotions.set(pool.model, { row, unavailable: pool.available === false })
+    windows.push({ ...row, ...(pool.model && { model: pool.model }), free: true, ...(pool.available === false && { aside: true }) })
   }
+  return { daily, promotions, card: { plan: "freecode", signIn: "kept", windows } }
+}
+
+// 展示时可以只返回活动额度。发消息前仍须重新读取并校验每日额度。
+export function usageCard(data, catalog, dailyError) {
+  const { card } = readMeters(data, catalog)
+  if (!card.windows.length) throw dailyError ?? new ServiceError("没有读到有效的 freecode 每日额度")
+  return card
+}
+
+export function buildUsage(data, catalog) {
+  const { daily, promotions, card } = readMeters(data, catalog)
+  if (!daily) throw new ServiceError("没有读到有效的 freecode 每日额度")
   return {
-    card: { plan: "freecode", signIn: "kept", windows },
+    card,
     check(model) {
       const promo = promotions.get(model)
       const row = promo?.row ?? daily

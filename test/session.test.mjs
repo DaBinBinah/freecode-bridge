@@ -270,3 +270,72 @@ test("长回复定期续期名额，正常结束、取消和中断都只归还�
   await assert.rejects(broken)
   assert.deepEqual(run.actions, ["release"])
 })
+
+function loginFixture(replies, device = {}) {
+  const waits = [], calls = []
+  const fetchImpl = async (url, init) => {
+    const op = opOf(url)
+    if (op === "time") return empty()
+    if (op === "code") return json({ verification_uri: "https://freecode.sh/activate", device_code: "secret-code", user_code: "TEST-1234", interval: 2, expires_in: 600, ...device })
+    calls.push(op)
+    return replies.shift()(init)
+  }
+  const auth = createAuth({ clientId: "test", fetchImpl, sleep: async ms => waits.push(ms) })
+  return { waits, calls, start: () => auth.hooks.methods[1].authorize({ terms: "confirmed" }) }
+}
+
+const approved = () => json({ access_token: "private-access", refresh_token: "private-refresh", expires_in: 3600 })
+const confirmed = () => json({ user: { id: "own" } })
+
+test("设备码支持嵌套状态码，遵守单次 Retry-After 并保留 slow_down 的增量", async () => {
+  const { waits, calls, start } = loginFixture([
+    () => json({ error: { code: "authorization_pending" } }, 400),
+    () => json({ error: { code: "slow_down" } }, 400, { "retry-after": "13" }),
+    () => json({ error: "authorization_pending" }, 400),
+    () => json({}, 503, { "retry-after": "12" }),
+    approved, confirmed,
+  ])
+  const flow = await start()
+  assert.match(flow.instructions, /TEST-1234.*10 分钟/)
+  assert.doesNotMatch(flow.instructions, /secret-code/)
+  assert.equal((await flow.callback()).type, "success")
+  assert.deepEqual(waits, [2000, 2000, 13000, 7000, 12000])
+  assert.deepEqual(calls, ["token", "token", "token", "token", "token", "get-session"])
+})
+
+test("授权后的会话检查可从短暂 503 和 429 恢复，只兑换一次设备码", async () => {
+  const { waits, calls, start } = loginFixture([approved, () => json({}, 503, { "retry-after": "3" }),
+    () => json({}, 429, { "retry-after": "1" }), confirmed])
+  const result = await (await start()).callback()
+  assert.equal(result.type, "success", result.error)
+  assert.deepEqual(waits, [2000, 3000, 1000])
+  assert.deepEqual(calls, ["token", "get-session", "get-session", "get-session"])
+})
+
+test("账号确认拒绝、反复失败或限流太久时，明确失败阶段，不回显凭据", async () => {
+  for (const [status, expected] of [[403, 1], [503, 3], [429, 1]]) {
+    const failed = () => json({ message: "private-access" }, status, status === 429 ? { "retry-after": "120" } : {})
+    const { calls, start } = loginFixture([approved, failed, failed, failed])
+    const result = await (await start()).callback()
+    assert.equal(result.type, "failed")
+    assert.match(result.error, /网页已授权.*确认账号失败/)
+    assert.doesNotMatch(result.error, /private|secret-code/)
+    assert.equal(calls.length, 1 + expected)
+  }
+})
+
+test("设备码到期与主动取消分别提示，换到令牌后不再受设备码到期影响", async (t) => {
+  const deadline = new AbortController()
+  const timeout = AbortSignal.timeout
+  t.mock.method(AbortSignal, "timeout", ms => ms === 600000 ? deadline.signal : timeout(ms))
+  const first = loginFixture([])
+  const flow = await first.start()
+  const cancel = new AbortController()
+  cancel.abort()
+  assert.match((await flow.callback(undefined, { signal: cancel.signal })).error, /已取消/)
+  const second = loginFixture([approved, () => { deadline.abort(); return confirmed() }])
+  assert.equal((await (await second.start()).callback()).type, "success")
+  assert.match((await flow.callback()).error, /已过期/)
+  assert.deepEqual(first.calls, [])
+  await assert.rejects(loginFixture([], { expires_in: 0 }).start(), /已过期/)
+})

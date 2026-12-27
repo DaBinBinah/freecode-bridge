@@ -81,15 +81,19 @@ export async function FreecodeBridgePlugin({ client } = {}, options = {}) {
     gate.setLoginState(ok ? "ready" : auth?.type === "api" ? "legacy" : "login")
     return ok
   }
+  const pendingUsage = new Map()
   const liveHooks = live && {
     ...backend.auth.hooks,
     async usage(getAuth) {
       try {
-        const stored = await getAuth()
+        const stored = typeof getAuth === "function" ? await getAuth() : getAuth
         signedIn(stored)
         const account = await backend.auth.fresh(stored)
         bind(account)
-        const card = await backend.usage(account)
+        // 合并同一次登录的并发刷新。完成后立即清除，手动刷新始终获取最新数据。
+        const id = account.installation
+        if (!pendingUsage.has(id)) pendingUsage.set(id, backend.usage(account).finally(() => pendingUsage.delete(id)))
+        const card = await pendingUsage.get(id)
         gate.setUsage(card)
         return card
       } catch (e) {

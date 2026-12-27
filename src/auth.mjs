@@ -61,7 +61,7 @@ async function failure(res) {
   // 账号名额已满时请求没有被受理，稍等即可再发。额度类的 429 不属于这种情况。
   const crowded = res.status === 429 && (/concurren|slot/i.test(code) || /\bruns? (?:are|is) busy\b/i.test(data?.message ?? data?.error?.message ?? data?.error))
   const reason = explain(res.status, crowded ? "slot" : code)
-  const wait = [402, 429].includes(res.status) ? retrySeconds(res.headers.get("retry-after"), data) : undefined
+  const wait = [402, 429, 503].includes(res.status) ? retrySeconds(res.headers.get("retry-after"), data) : undefined
   if (reason) return Object.assign(new ServiceError(`${reason}（HTTP ${res.status}${code ? `，${code}` : ""}）`, res.status, res.status === 429 ? "rate_limit_error" : "api_error", wait), { crowded })
   if (res.status === 429 || res.status === 402) {
     const message = res.status === 402 ? "freecode 额度不足。" : "freecode 暂时限制了请求。"
@@ -193,56 +193,78 @@ export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = g
     const url = new URL(target)
     if (![AUTH, "https://freecode.sh"].includes(url.origin) || url.username || url.password || !device.device_code || !device.user_code)
       throw new ServiceError("freecode 登录地址或设备码无效")
-    const deadline = AbortSignal.timeout(Math.min(900, Math.max(1, Number(device.expires_in) || 900)) * 1000)
+    const seconds = Math.min(900, Math.floor(Number(device.expires_in ?? 900)))
+    if (!(seconds > 0)) throw new ServiceError(explainLogin(400, { error: "expired_token" }))
+    const deadline = AbortSignal.timeout(seconds * 1000)
+    const validity = seconds % 60 ? `${seconds} 秒` : `${seconds / 60} 分钟`
     return {
       url: url.href, method: "auto",
       ...(manual && { opened: true }),
-      instructions: `${manual ? `请复制这个链接，在你想用的浏览器里打开：${url.href} 。然后` : "请"}在 freecode 网页核对设备码 ${device.user_code} 并授权。数据授权设置：${PRIVACY}`,
+      instructions: `${manual ? `请复制这个链接，在你想用的浏览器里打开：${url.href} 。然后` : "请"}在 freecode 网页核对设备码 ${device.user_code}，在 ${validity} 内批准连接。授权后请保持此窗口打开，插件会自动确认账号。数据授权设置：${PRIVACY}`,
       async callback(_code, context = {}) {
-        const abort = AbortSignal.any([signal, context.signal, deadline].filter(Boolean))
-        let interval = Math.max(1, Number(device.interval) || 5), dropped = 0
+        const cancel = AbortSignal.any([signal, context.signal].filter(Boolean))
+        const polling = AbortSignal.any([cancel, deadline])
+        let account
         try {
-          for (;;) {
-            await sleep(interval * 1000, undefined, { signal: abort })
-            let poll
-            try {
-              poll = await exchange(login, { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: device.device_code }, abort)
-              if (poll.status >= 500) throw new ServiceError(explain(poll.status))
-            } catch (error) {
-              // 等待批准要几分钟，期间网络抖动或服务端短暂出错不算登录失败。
-              abort.throwIfAborted()
-              if (++dropped > 5) throw error
-              continue
-            }
-            dropped = 0
-            if (!poll.ok) {
-              const data = await poll.json().catch(() => null)
-              const slower = data?.error === "slow_down" || poll.status === 429
-              if (slower) interval += 5
-              if (slower || data?.error === "authorization_pending") continue
-              return { type: "failed", error: explainLogin(poll.status, data) }
-            }
-            const account = tokens(await readJson(poll), login)
-            const { user } = await whoami(account, abort)
-            if (!user?.id || user.isAnonymous) throw new ServiceError("请登录自己的 freecode 账号")
-            return { type: "success", ...account, accountId: user.id, confirmed: true }
-          }
+          account = await pollDevice(login, device, polling)
+          // 设备码只用来换取令牌。已经批准的登录不应在确认账号时因设备码到期而中断。
+          context.onProgress?.("网页已授权，正在确认账号。")
+          const { user } = await whoami(account, cancel)
+          cancel.throwIfAborted()
+          if (!user?.id || user.isAnonymous) throw new ServiceError("请登录自己的 freecode 账号")
+          return { type: "success", ...account, accountId: user.id, confirmed: true }
         } catch (e) {
-          return { type: "failed", error: e instanceof ServiceError ? e.message : "登录已取消或超时" }
+          if (cancel.aborted) return { type: "failed", error: "登录已取消" }
+          if (!account && deadline.aborted) return { type: "failed", error: explainLogin(400, { error: "expired_token" }) }
+          const reason = e instanceof ServiceError ? e.message : "请检查网络后重新登录。"
+          return { type: "failed", error: (account ? "网页已授权，但确认账号失败。" : "设备码授权未完成。") + reason }
         }
       },
     }
   }
 
-  // 令牌已经拿到，确认账号时遇到网络抖动就再试，不必让用户重新批准。
+  async function pollDevice(login, device, signal) {
+    let interval = Math.min(900, Math.max(1, Number(device.interval) || 5))
+    let wait = interval, dropped = 0
+    for (;;) {
+      await sleep(wait * 1000, undefined, { signal })
+      signal.throwIfAborted()
+      let poll
+      try {
+        poll = await exchange(login, { grant_type: "urn:ietf:params:oauth:grant-type:device_code", device_code: device.device_code }, signal)
+        if (poll.status >= 500) {
+          await poll.body?.cancel().catch(() => {})
+          throw new ServiceError("freecode 登录服务暂时不可用，请稍后重试。", poll.status)
+        }
+      } catch (error) {
+        signal.throwIfAborted()
+        if (++dropped > 5) throw error
+        wait = Math.max(interval, Number(retrySeconds(poll?.headers.get("retry-after"))) || 0)
+        continue
+      }
+      if (poll.ok) return tokens(await readJson(poll), login)
+      const data = await poll.json().catch(() => null)
+      const code = errorCode(data)
+      const slower = code === "slow_down" || poll.status === 429
+      if (!slower && code !== "authorization_pending") throw new ServiceError(explainLogin(poll.status, data), poll.status)
+      dropped = 0
+      // slow_down 会提高后续轮询间隔，Retry-After 只约束下一次。
+      if (slower) interval += 5
+      wait = Math.max(interval, Number(retrySeconds(poll.headers.get("retry-after"), data)) || 0)
+    }
+  }
+
+  // 已换到令牌，只重试读取会话，不重复兑换一次性设备码。
   async function whoami(account, signal) {
     for (let tries = 1; ; tries++) {
       try {
         return await call(account, "/api/auth/get-session", { signal }) ?? {}
       } catch (error) {
         signal.throwIfAborted()
-        if (!error.offline || tries >= 3) throw error
-        await sleep(1000, undefined, { signal })
+        const transient = error.offline || [429, 500, 502, 503, 504].includes(error.status)
+        const wait = Number(error.retryAfter) || tries
+        if (!transient || tries >= 3 || wait > 5) throw error
+        await sleep(wait * 1000, undefined, { signal })
       }
     }
   }
@@ -297,7 +319,7 @@ export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = g
   }
 
   async function fresh(a, rejected) {
-    if (!valid(a)) throw new ServiceError(a?.type === "api" ? "旧版演示密钥不能读取 freecode 模型。请移除演示登录并使用浏览器重新登录。" : "请先登录 freecode 并确认条款和数据选项", 401, "authentication_error")
+    if (!valid(a)) throw new ServiceError(a?.type === "api" ? "旧版演示密钥不能读取 freecode 模型。请移除演示登录并使用设备码重新登录。" : "请先登录 freecode 并确认条款和数据选项", 401, "authentication_error")
     if (usable(a, rejected)) return a
     const renewAndSave = async (stored) => {
       if (stored && (stored.accountId !== a.accountId || stored.installation !== a.installation))
@@ -335,8 +357,8 @@ export function createAuth({ clientId = DEFAULT_CLIENT_ID, client, fetchImpl = g
   return { valid, fresh, request, sendsDevice, verifySession, hooks: {
     single: true, rotating: true, refresh, refreshLead: LEAD,
     methods: [
-      { type: "oauth", label: "使用 freecode 浏览器登录", authorize, prompts },
-      { type: "oauth", label: "复制链接登录（自己选择浏览器）", authorize: (inputs, context) => authorize(inputs, context, true), prompts },
+      { type: "oauth", label: "设备码登录（自动打开浏览器）", authorize, prompts },
+      { type: "oauth", label: "设备码登录（复制链接，自己选择浏览器）", authorize: (inputs, context) => authorize(inputs, context, true), prompts },
     ],
   } }
 }

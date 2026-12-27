@@ -108,3 +108,49 @@ test("活动额度读取太慢时，额度卡片在 8 秒内先显示每日额�
     AbortSignal.timeout = original
   }
 })
+
+test("每日额度缺失时保留活动额度，发送前的检查仍拒绝缺失的每日额度", async () => {
+  for (const daily of [() => json({}, 503), () => json({ usage: { today: { usedRatio: -1 } } })]) {
+    const backend = createBackend("freecode", { fetchImpl: async url => url.includes("/usage") ? daily()
+      : json({ models: [{ id: "free" }], promotion: { label: "临时额度", usedRatio: 0.25 },
+        astraPromotion: { model: "bonus", usedRatio: 0, resetsAt: "2030-04-05T00:00:00Z" } }) })
+    const account = authOf()
+    const card = await backend.usage(account)
+    assert.deepEqual(card.windows.map(w => [w.name, w.display]), [["临时额度", "剩余 75%"], ["bonus", "剩余 100%"]])
+    assert.equal(card.windows[1].resetsAt, "2030-04-05T00:00:00.000Z")
+    await assert.rejects(backend.prepare(account, { model: "free", messages: [] }), /额度/)
+  }
+})
+
+test("活动额度不能掩盖凭据错误、取消或双接口失败", async () => {
+  for (const status of [401, 403, 503]) {
+    const backend = createBackend("freecode", { clientId: "other", fetchImpl: async url =>
+      url.includes("/usage") ? json({}, status) : json({ promotion: { usedRatio: 0.5 } }, status === 503 ? 503 : 200) })
+    await assert.rejects(backend.usage(authOf()), { status })
+    await assert.rejects(backend.usage(authOf(), AbortSignal.abort()), { name: "AbortError" })
+  }
+})
+
+test("额度钩子支持直接传入登录信息，同时刷新只发送一组请求，完成后重新获取", async t => {
+  let calls = 0
+  t.mock.method(globalThis, "fetch", async url => {
+    calls++
+    return url.includes("/usage") ? json({ usage: { today: { usedRatio: 0.2 } } }) : json({ models: [] })
+  })
+  const plugin = await FreecodeBridgePlugin({}, { backend: "freecode", clientId: "test", port: 0, autoOpenPanel: false })
+  const desks = globalThis[Symbol.for("freecode-bridge.desks")]
+  const desk = desks.get(0)
+  try {
+    await desk.panel.ready
+    const auth = authOf()
+    const [direct, getter] = await Promise.all([plugin.auth.usage(auth), plugin.auth.usage(async () => auth)])
+    assert.equal(direct.windows[0].used, 20)
+    assert.deepEqual(direct, getter)
+    assert.equal(calls, 2)
+    await plugin.auth.usage(auth)
+    assert.equal(calls, 4)
+  } finally {
+    await desk.panel.close()
+    desks.delete(0)
+  }
+})

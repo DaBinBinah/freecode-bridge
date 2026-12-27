@@ -7,7 +7,7 @@ import { holdLease } from "../lease.mjs"
 import { acceptsImages, applyBudget, modelLimits } from "../limits.mjs"
 import { PROGRESS_HEADER } from "../progress.mjs"
 import { checkedJSON } from "../reply.mjs"
-import { buildUsage } from "../usage.mjs"
+import { buildUsage, usageCard } from "../usage.mjs"
 
 const WORKSPACE = "/api/workspace"
 const ADS = WORKSPACE + "/monetization/"
@@ -15,7 +15,7 @@ const ADS = WORKSPACE + "/monetization/"
 const FALLBACK_HEADER = { "x-freecode-ember-fallback-v1": "1" }
 // 账号名额已满时，最多替用户等三次、合计半分钟。其他限流照旧交给用户决定。
 const CROWDED = { tries: 3, seconds: 4, total: 30 }
-// 宿主刷新额度卡片时不会等太久。活动额度读得慢时先显示每日额度，不让整张卡片超时。
+// 宿主刷新额度卡片时不会等太久。两项分别限时，保留先返回的额度。
 const CARD_TIMEOUT = 8000
 const text = (s) => typeof s === "string" && s.trim()
 function link(value) {
@@ -85,14 +85,24 @@ export function createFreecodeBackend(options) {
   const auth = createAuth(options)
   const sleep = options.sleep ?? delay
   const request = auth.request
-  async function catalog(account, signal, timeout) {
-    const data = await request(account, WORKSPACE + "/funded-models?launches=1", { signal, timeout, headers: FALLBACK_HEADER })
+  const readCatalog = (account, signal, timeout) => request(account, WORKSPACE + "/funded-models?launches=1", { signal, timeout, headers: FALLBACK_HEADER })
+  function availableCatalog(data) {
     if (!Array.isArray(data?.models)) throw new ServiceError("freecode 模型列表格式无效")
     // 模型列表和发送请求必须使用相同的可用性判断。
     return { ...data, models: data.models.filter((m) => text(m?.id) && m.enabled !== false && m.available !== false) }
   }
+  const catalog = (account, signal) => readCatalog(account, signal).then(availableCatalog)
   // 模型列表和额度互不依赖，同时读取，发消息前少等一次往返。
   const readUsage = (account, signal, timeout) => request(account, WORKSPACE + "/usage?view=today", { signal, timeout })
+  async function readCard(account, signal, listing) {
+    // Adapted from opencode-freecode-auth (MIT, see docs/opencode-freecode-auth.LICENSE).
+    const [daily, models] = await Promise.allSettled([readUsage(account, signal, CARD_TIMEOUT), listing])
+    signal?.throwIfAborted()
+    for (const result of [daily, models]) {
+      if ([401, 403].includes(result.reason?.status)) throw result.reason
+    }
+    return usageCard(daily.value, models.value, daily.reason)
+  }
   return {
     kind: "freecode", auth,
     async models(account, signal) {
@@ -102,9 +112,16 @@ export function createFreecodeBackend(options) {
         return { id: m.id, name: text(m.label) || text(m.name) || m.id, tools: m.tool_call !== false, image: acceptsImages(m), context, output }
       })
     },
-    async usage(account, signal) {
-      const [data, models] = await Promise.all([readUsage(account, signal, CARD_TIMEOUT), catalog(account, signal, CARD_TIMEOUT).catch(() => null)])
-      return buildUsage(data, models).card
+    usage(account, signal) {
+      return readCard(account, signal, readCatalog(account, signal, CARD_TIMEOUT))
+    },
+    checkAccount(account, signal) {
+      // 终端排查只读一次模型目录，同时获取可用模型数和活动额度。
+      const listing = readCatalog(account, signal, CARD_TIMEOUT)
+      return Promise.allSettled([
+        listing.then(data => availableCatalog(data).models.length),
+        readCard(account, signal, listing),
+      ])
     },
     async prepare(account, body, signal) {
       await auth.verifySession(account, signal)
