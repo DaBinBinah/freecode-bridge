@@ -26,6 +26,7 @@ import os from "node:os"
 import path from "node:path"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
+import { setTimeout as sleep } from "node:timers/promises"
 
 const execFileAsync = promisify(execFile)
 
@@ -36,6 +37,8 @@ const CLIENT_ID = "freecode-cli"
 const TOKEN_PATH = "/api/auth/oauth2/token"
 const SESSION_PATH = "/api/auth/get-session"
 const INFERENCE_PATH = "/api/workspace/inference/v1/messages"
+const MODELS_PATH = "/api/workspace/funded-models"
+const TURN_PATH = "/api/workspace/account-slots/turn"
 const DESKTOP_VERSION = "0.1.0-rc.2039"
 const LOGIN_TIMEOUT_MS = 900_000
 
@@ -50,12 +53,14 @@ const BASE_MODELS = {
   },
   "muse-ember": {
     name: "Muse Ember 1.1 (freecode)",
+    tag: "部分地区不可用",
     limit: { context: 200_000, output: 32_768 },
     tool_call: true,
     reasoning: true,
   },
   "gemini-neon": {
     name: "Gemini Helium (freecode)",
+    tag: "部分地区不可用",
     limit: { context: 200_000, output: 32_768 },
     tool_call: true,
     reasoning: true,
@@ -84,7 +89,40 @@ function stableJson(value) {
 }
 
 function authToken(auth) {
-  return auth?.key || auth?.access || ""
+  return auth?.access || auth?.key || ""
+}
+
+function signingKey(auth) {
+  return auth?.metadata?.dpopPrivateJwk || auth?.dpop || auth?.metadata?.dpop
+}
+
+function refreshToken(auth) {
+  return auth?.refresh || auth?.refreshToken || auth?.metadata?.refreshToken || auth?.metadata?.refresh
+}
+
+function withTimeout(signal, ms) {
+  const timeout = AbortSignal.timeout(ms)
+  if (!signal) return timeout
+  if (AbortSignal.any) return AbortSignal.any([signal, timeout])
+  // Node 18.0–18.16
+  const controller = new AbortController()
+  const abort = (event) => controller.abort(event.target.reason)
+  if (signal.aborted) controller.abort(signal.reason)
+  else {
+    signal.addEventListener("abort", abort, { once: true })
+    timeout.addEventListener("abort", abort, { once: true })
+    controller.signal.addEventListener("abort", () => {
+      signal.removeEventListener("abort", abort)
+      timeout.removeEventListener("abort", abort)
+    }, { once: true })
+  }
+  return controller.signal
+}
+
+function remember(map, key, value) {
+  map.set(key, value)
+  if (map.size > 256) map.delete(map.keys().next().value)
+  return value
 }
 
 function errorResponse(status, text, code) {
@@ -92,8 +130,10 @@ function errorResponse(status, text, code) {
   try {
     const j = JSON.parse(text)
     message = j?.error?.message || j?.message || j?.code || text
-    code = code || j?.code || j?.error?.type
+    code = code || j?.error?.code || j?.code || j?.error?.type
   } catch {}
+  if (status === 403 && /region/i.test(`${code} ${message}`))
+    message = `当前地区无法使用此模型，可尝试 freecode/free。原始提示：${message}`
   return new Response(
     JSON.stringify({ error: { message: String(message).slice(0, 1000), type: code || "freecode_error", code: code || null } }),
     { status, headers: { "content-type": "application/json" } },
@@ -265,7 +305,7 @@ async function generateDpopPrivateJwk() {
   return { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y, d: jwk.d }
 }
 
-async function dpopProof(privateJwk, method, url, accessToken) {
+async function dpopProof(privateJwk, method, url, accessToken, { nonce, offset = 0 } = {}) {
   const header = b64url(
     JSON.stringify({
       typ: "dpop+jwt",
@@ -273,7 +313,8 @@ async function dpopProof(privateJwk, method, url, accessToken) {
       jwk: { kty: privateJwk.kty, crv: privateJwk.crv, x: privateJwk.x, y: privateJwk.y },
     }),
   )
-  const payload = { htm: method.toUpperCase(), htu: url, iat: Math.floor(Date.now() / 1000), jti: crypto.randomUUID() }
+  const payload = { htm: method.toUpperCase(), htu: url, iat: Math.floor((Date.now() + offset) / 1000), jti: crypto.randomUUID() }
+  if (nonce) payload.nonce = nonce
   if (accessToken) payload.ath = sha256b64url(accessToken)
   const signingInput = `${header}.${b64url(JSON.stringify(payload))}`
   const key = await crypto.webcrypto.subtle.importKey(
@@ -291,7 +332,9 @@ async function dpopProof(privateJwk, method, url, accessToken) {
   return `${signingInput}.${b64url(sig)}`
 }
 
-// 带身份头 + DPoP 的请求；accessToken 为空时只带 proof（换票用）
+// nonce 只在同一服务、同一登录密钥下复用，不保存私钥。
+const proofHints = new Map()
+
 async function freecodeFetch(origin, pathName, { method = "GET", form, body, accessToken, dpopPrivateJwk, headers, signal, version } = {}) {
   const url = `${origin}${pathName}`
   const finalHeaders = {
@@ -302,33 +345,86 @@ async function freecodeFetch(origin, pathName, { method = "GET", form, body, acc
   if (form) finalHeaders["content-type"] = "application/x-www-form-urlencoded"
   if (body !== undefined) finalHeaders["content-type"] = "application/json"
   if (accessToken) finalHeaders.authorization = `DPoP ${accessToken}`
-  if (dpopPrivateJwk) finalHeaders.dpop = await dpopProof(dpopPrivateJwk, method, url, accessToken)
-  return fetch(url, {
-    method,
-    headers: finalHeaders,
-    body: form ? new URLSearchParams(form).toString() : body !== undefined ? JSON.stringify(body) : undefined,
-    signal,
-    redirect: "error",
-  })
+  const data = form ? new URLSearchParams(form).toString() : body !== undefined ? JSON.stringify(body) : undefined
+  const key = `${origin}:${dpopPrivateJwk?.x}:${dpopPrivateJwk?.y}`
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted()
+    const hints = proofHints.get(key) || {}
+    const signed = { ...finalHeaders }
+    if (dpopPrivateJwk) signed.dpop = await dpopProof(dpopPrivateJwk, method, url, accessToken, hints)
+    const res = await fetch(url, { method, headers: signed, body: data, signal, redirect: "error" })
+    if (!dpopPrivateJwk) return res
+    const nonce = res.headers.get("dpop-nonce")
+    const time = res.headers.get("x-freecode-server-time")
+    const next = { ...proofHints.get(key) }
+    if (nonce) next.nonce = nonce
+    if (/^\d{13}$/.test(time)) next.offset = Number(time) - Date.now()
+    remember(proofHints, key, next)
+    if (attempt || (res.status !== 400 && res.status !== 401)) return res
+    const error = await res.clone().json().catch(() => null)
+    const challenge = res.headers.get("www-authenticate") || ""
+    const skew = error?.dpop_reason === "clock_skew" || /iat is outside/i.test(error?.error_description)
+    if (skew && !time) {
+      const date = Date.parse(res.headers.get("date"))
+      if (Number.isFinite(date)) next.offset = date - Date.now()
+    }
+    const needsNonce = nonce && /use_dpop_nonce|invalid_dpop_proof/i.test(`${challenge} ${error?.error}`)
+    if (!needsNonce && !(skew && Number.isFinite(next.offset))) return res
+    await res.body?.cancel()
+  }
 }
 
 async function tokenRequest(form, dpopPrivateJwk, version) {
-  const res = await freecodeFetch(AUTH_ORIGIN, TOKEN_PATH, { method: "POST", form, dpopPrivateJwk, version })
+  const res = await freecodeFetch(AUTH_ORIGIN, TOKEN_PATH, {
+    method: "POST", form, dpopPrivateJwk, version, signal: AbortSignal.timeout(8000),
+  })
   const j = await res.json().catch(() => null)
   if (!res.ok || !j?.access_token) {
     throw Object.assign(
       new Error(j?.error_description || j?.error || `freecode 换票失败（HTTP ${res.status}）`),
-      { status: res.status },
+      { status: res.status, code: j?.error },
     )
   }
   return j
 }
 
-async function readSession(accessToken, dpopPrivateJwk, version) {
-  const res = await freecodeFetch(API_ORIGIN, SESSION_PATH, { accessToken, dpopPrivateJwk, version })
-  const j = await res.json().catch(() => null)
-  if (!res.ok || !j?.user) throw new Error(`freecode 会话校验失败（HTTP ${res.status}）`)
-  return j.user
+function tokenExpiry(tokens) {
+  return tokens.expires_at > 0 ? Number(tokens.expires_at) * 1000 : Date.now() + Number(tokens.expires_in || 3600) * 1000
+}
+
+async function signedIn(tokens, dpopPrivateJwk, version, signal) {
+  const res = await freecodeFetch(API_ORIGIN, SESSION_PATH, {
+    accessToken: tokens.access_token, dpopPrivateJwk, version, signal: withTimeout(signal, 8000),
+  })
+  const { user } = (await res.json().catch(() => null)) || {}
+  if (!res.ok || !user) throw new Error(`freecode 会话校验失败（HTTP ${res.status}）`)
+  return {
+    type: "success",
+    access: tokens.access_token,
+    refresh: tokens.refresh_token,
+    expires: tokenExpiry(tokens),
+    accountId: user.email || user.id,
+    metadata: {
+      refreshToken: tokens.refresh_token,
+      dpopPrivateJwk,
+      email: user.email || "",
+      userId: user.id || "",
+    },
+  }
+}
+
+function deviceError(body, status) {
+  const code = body?.error || body?.code
+  const hint = {
+    invalid_grant: "未能完成设备授权，请先在 https://freecode.sh/app 完成注册和首次设置，再申请新设备码。",
+    registered_account_required: "请先在 https://freecode.sh/app 完成注册和首次设置。",
+    device_verification_required: "请在网页完成设备验证，并检查系统时间是否同步。",
+    invalid_dpop_proof: "请求签名验证失败，请检查系统时间是否同步。",
+    access_denied: "设备授权被拒绝，请重新登录。",
+    expired_token: "设备码已过期，请重新登录。",
+    account_blocked: "账号受限，请联系 freecode 支持。",
+  }
+  return Object.hasOwn(hint, code) ? `${hint[code]}（${code}）` : body?.error_description || code || `设备登录失败（HTTP ${status}）`
 }
 
 // ---------------------------------------------------------------- 浏览器登录（PKCE）
@@ -407,6 +503,8 @@ function deviceMethod(version, manual = false) {
       const dpopPrivateJwk = await generateDpopPrivateJwk()
       const res = await freecodeFetch(AUTH_ORIGIN, "/api/auth/device/code", {
         method: "POST",
+        dpopPrivateJwk,
+        signal: AbortSignal.timeout(15_000),
         body: {
           client_id: CLIENT_ID,
           scope: "openid profile email offline_access freecode:inference",
@@ -416,10 +514,10 @@ function deviceMethod(version, manual = false) {
       })
       const flow = await res.json().catch(() => null)
       if (!res.ok || !flow?.device_code || !flow?.user_code) {
-        return { type: "failed", error: `freecode 设备码申请失败（HTTP ${res.status}）` }
+        return { type: "failed", error: deviceError(flow, res.status) }
       }
-      const intervalMs = Math.max(Number(flow.interval || 5), 1) * 1000
-      const deadline = Date.now() + Number(flow.expires_in || 600) * 1000
+      let intervalMs = Math.max(Number(flow.interval) || 5, 1) * 1000
+      const deadline = Date.now() + (Number(flow.expires_in) || 600) * 1000
       return {
         url: flow.verification_uri_complete || flow.verification_uri,
         instructions: manual
@@ -428,11 +526,11 @@ function deviceMethod(version, manual = false) {
         method: "auto",
         // opened: true = magpie 不要自动打开浏览器，用户自己复制链接选账号
         ...(manual ? { opened: true } : {}),
-        async callback() {
+        async callback(_code, { signal } = {}) {
           try {
             for (;;) {
-              if (Date.now() > deadline) return { type: "failed", error: "设备码已过期，请重新登录" }
-              await new Promise((r) => setTimeout(r, intervalMs))
+              await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())), undefined, { signal })
+              if (Date.now() >= deadline) return { type: "failed", error: "设备码已过期，请重新登录" }
               const poll = await freecodeFetch(AUTH_ORIGIN, TOKEN_PATH, {
                 method: "POST",
                 form: {
@@ -441,28 +539,13 @@ function deviceMethod(version, manual = false) {
                   client_id: CLIENT_ID,
                 },
                 dpopPrivateJwk,
+                signal: withTimeout(signal, Math.min(15_000, Math.max(1, deadline - Date.now()))),
                 version,
               })
               const tokens = await poll.json().catch(() => null)
-              if (poll.ok && tokens?.access_token) {
-                const user = await readSession(tokens.access_token, dpopPrivateJwk, version)
-                return {
-                  type: "success",
-                  access: tokens.access_token,
-                  refresh: tokens.refresh_token,
-                  expires: Date.now() + Number(tokens.expires_in || 3600) * 1000,
-                  accountId: user.email || user.id,
-                  metadata: {
-                    refreshToken: tokens.refresh_token,
-                    dpopPrivateJwk,
-                    email: user.email || "",
-                    userId: user.id || "",
-                  },
-                }
-              }
-              const code = tokens?.error
-              if (code === "authorization_pending" || code === "slow_down") continue
-              return { type: "failed", error: tokens?.error_description || code || `登录失败（HTTP ${poll.status}）` }
+              if (poll.ok && tokens?.access_token) return await signedIn(tokens, dpopPrivateJwk, version, signal)
+              if (tokens?.error === "slow_down") intervalMs += 5000
+              else if (tokens?.error !== "authorization_pending") return { type: "failed", error: deviceError(tokens, poll.status) }
             }
           } catch (err) {
             return { type: "failed", error: String(err?.message || err) }
@@ -512,20 +595,7 @@ function oauthMethod(version) {
               dpopPrivateJwk,
               version,
             )
-            const user = await readSession(tokens.access_token, dpopPrivateJwk, version)
-            return {
-              type: "success",
-              access: tokens.access_token,
-              refresh: tokens.refresh_token,
-              expires: Date.now() + Number(tokens.expires_in || 3600) * 1000,
-              accountId: user.email || user.id,
-              metadata: {
-                refreshToken: tokens.refresh_token,
-                dpopPrivateJwk,
-                email: user.email || "",
-                userId: user.id || "",
-              },
-            }
+            return await signedIn(tokens, dpopPrivateJwk, version)
           } catch (err) {
             return { type: "failed", error: String(err?.message || err) }
           } finally {
@@ -614,7 +684,7 @@ function buildAnthropicBody(body) {
   }
 
   const out = {
-    model: BASE_MODELS[body.model] ? body.model : "free",
+    model: typeof body.model === "string" && body.model ? body.model.replace(/^freecode\//, "") : "free",
     max_tokens: Math.min(Math.max(Number(body.max_tokens || body.max_completion_tokens || 8192), 1), 32_768),
     stream: true,
     messages: merged,
@@ -672,7 +742,7 @@ function mapStopReason(reason) {
 }
 
 // 把上游 Anthropic SSE 流翻译成 OpenAI chunk 流；collect 时同时攒整包
-function translateStream(upstreamBody, model, collect) {
+function translateStream(upstreamBody, model, collect, onDone) {
   const enc = new TextEncoder()
   const dec = new TextDecoder()
   let buffer = ""
@@ -683,16 +753,23 @@ function translateStream(upstreamBody, model, collect) {
   let nextToolIndex = 0
   const collected = collect ? { text: "", reasoning: "", toolCalls: [] } : null
 
+  const reader = upstreamBody.getReader()
+  let cancelled = false
+  let cancellation
   return new ReadableStream({
+    cancel(reason) {
+      cancelled = true
+      return cancellation = reader.cancel(reason)
+    },
     async start(controller) {
-      const send = (s) => controller.enqueue(enc.encode(s))
+      const send = (s) => { if (!cancelled) controller.enqueue(enc.encode(s)) }
       send(openaiChunk(model, { role: "assistant", content: "" }))
-      const reader = upstreamBody.getReader()
       try {
-        for (;;) {
+        events: for (;;) {
           const { done, value } = await reader.read()
-          if (done) break
-          buffer += dec.decode(value, { stream: true })
+          if (cancelled) break
+          buffer += done ? dec.decode() + "\n\n" : dec.decode(value, { stream: true })
+          buffer = buffer.replaceAll("\r\n", "\n")
           let idx
           while ((idx = buffer.indexOf("\n\n")) >= 0) {
             const rawEvent = buffer.slice(0, idx)
@@ -700,13 +777,15 @@ function translateStream(upstreamBody, model, collect) {
             for (const line of rawEvent.split("\n")) {
               if (!line.startsWith("data:")) continue
               const data = line.slice(5).trim()
-              if (!data || data === "[DONE]") continue
+              if (!data) continue
+              if (data === "[DONE]") break events
               let ev
               try {
                 ev = JSON.parse(data)
               } catch {
                 continue
               }
+              if (ev.type === "message_stop") break events
               if (ev.type === "message_start") {
                 inputTokens = ev.message?.usage?.input_tokens || 0
               } else if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
@@ -741,19 +820,19 @@ function translateStream(upstreamBody, model, collect) {
               } else if (ev.type === "message_delta") {
                 stopReason = ev.delta?.stop_reason || stopReason
                 outputTokens = ev.usage?.output_tokens ?? outputTokens
-              } else if (ev.type === "error") {
-                send(
-                  openaiChunk(model, {
-                    content: `\n[freecode error: ${ev.error?.message || ev.error?.type || "unknown"}]`,
-                  }),
-                )
-              }
+              } else if (ev.type === "error") throw new Error(ev.error?.message || ev.error?.type || "freecode 流式响应失败")
             }
           }
+          if (done) break
         }
       } catch (err) {
-        send(openaiChunk(model, { content: `\n[freecode stream error: ${err?.message || err}]` }))
+        if (!cancelled) controller.error(err)
+        return
+      } finally {
+        await (cancellation || reader.cancel()).catch(() => {})
+        onDone?.()
       }
+      if (cancelled) return
       const usage = {
         prompt_tokens: inputTokens,
         completion_tokens: outputTokens,
@@ -803,10 +882,303 @@ async function collectCompletion(upstreamBody, model) {
   )
 }
 
+// ---------------------------------------------------------------- 会话续期
+
+function sessionKey(account) {
+  const key = signingKey(account)
+  return key?.d && key.x && key.y ? `${key.x}.${key.y}` : undefined
+}
+
+function tokenPairId(account) {
+  return sha256b64url(JSON.stringify([authToken(account), refreshToken(account)]))
+}
+
+function createSessions(client, version) {
+  // 每次登录生成独立的 DPoP 密钥。并发的额度、模型和推理请求共用一次换票。
+  const pending = new Map()
+  const renewed = new Map()
+
+  function current(account) {
+    const entry = renewed.get(sessionKey(account))
+    if (!entry || !entry.previous.has(tokenPairId(account))) return account
+    return { ...account, ...entry.tokens }
+  }
+
+  async function exchange(account) {
+    const key = sessionKey(account)
+    const refresh = refreshToken(account)
+    if (!key || !refresh) {
+      throw Object.assign(new Error("缺少续期凭据，请重新登录 freecode"), { signIn: "expired" })
+    }
+    const latest = current(account)
+    if (latest !== account) return latest
+    if (pending.has(key)) return pending.get(key)
+    const work = tokenRequest(
+      { grant_type: "refresh_token", refresh_token: refresh, client_id: CLIENT_ID },
+      signingKey(account), version,
+    ).then((data) => {
+      const next = data.refresh_token || refresh
+      const tokens = {
+        access: data.access_token,
+        key: data.access_token,
+        refresh: next,
+        expires: tokenExpiry(data),
+        metadata: { ...account.metadata, refreshToken: next, dpopPrivateJwk: signingKey(account) },
+      }
+      if (account.refreshToken) tokens.refreshToken = next
+      const previous = renewed.get(key)?.previous || new Set()
+      previous.add(tokenPairId(account))
+      previous.delete(tokenPairId(tokens))
+      if (previous.size > 8) previous.delete(previous.values().next().value)
+      remember(renewed, key, { tokens, previous })
+      return { ...account, ...tokens }
+    }).catch((err) => {
+      if (err.code === "invalid_grant" || err.code === "invalid_refresh_token") {
+        throw Object.assign(new Error("freecode 登录已失效，请重新登录"), { signIn: "expired" })
+      }
+      throw new Error(`freecode 暂时无法续期：${err.message}`, { cause: err })
+    }).finally(() => pending.delete(key))
+    pending.set(key, work)
+    return work
+  }
+
+  // auth.refresh 由宿主持锁并保存。请求内遇到 401 则主动加锁、重读并保存。
+  const recovering = new Map()
+  async function recover(account) {
+    const key = sessionKey(account)
+    if (recovering.has(key)) return recovering.get(key)
+    async function run() {
+      let result
+      async function update(stored) {
+        if (stored && sessionKey(stored) !== key) throw new Error("freecode 登录已变更，请重试")
+        if (stored && tokenPairId(stored) !== tokenPairId(account)) {
+          result = current(stored)
+          return result
+        }
+        result = await exchange(stored || account)
+        if (client?.auth?.set) {
+          try {
+            const saved = await client.auth.set({ path: { id: PROVIDER }, body: { ...result, type: "oauth" } })
+            if (saved?.error) throw new Error()
+          } catch {
+            // 换票已成功，不能再花一次旧 refresh token。
+            console.warn("freecode 续期成功，但未能保存登录信息。重启后可能需要重新登录。")
+          }
+        }
+        return result
+      }
+      if (typeof client?.auth?.lock === "function") {
+        await client.auth.lock({ path: { id: PROVIDER } }, update)
+        if (result) return result
+      }
+      return update()
+    }
+    const work = run().finally(() => recovering.delete(key))
+    recovering.set(key, work)
+    return work
+  }
+
+  async function request(account, send, signal) {
+    signal?.throwIfAborted()
+    let active = current(account)
+    if (active.expires > 0 && active.expires <= Date.now() && refreshToken(active)) {
+      active = await recover(active)
+    }
+    signal?.throwIfAborted()
+    let res = await send(active)
+    if (res.status === 401 && refreshToken(active)) {
+      await res.body?.cancel()
+      signal?.throwIfAborted()
+      const next = await recover(active)
+      signal?.throwIfAborted()
+      res = await send(next)
+    }
+    return res
+  }
+
+  async function json(account, pathName, signal) {
+    const res = await request(account, (active) => freecodeFetch(API_ORIGIN, pathName, {
+      accessToken: authToken(active), dpopPrivateJwk: signingKey(active), signal, version,
+    }), signal)
+    if (res.ok) return res.json()
+    await res.body?.cancel()
+    throw new Error(`freecode HTTP ${res.status}`)
+  }
+  return { refresh: exchange, request, json }
+}
+
+// ---------------------------------------------------------------- 并发和重试
+
+function createQueue(limit) {
+  const waiting = []
+  let active = 0
+  function advance() {
+    while (active < limit && waiting.length) {
+      const next = waiting.shift()
+      active++
+      next()
+    }
+  }
+  return (signal) => new Promise((resolve, reject) => {
+    signal?.throwIfAborted()
+    function abort() {
+      waiting.splice(waiting.indexOf(start), 1)
+      reject(signal.reason)
+    }
+    function start() {
+      signal?.removeEventListener("abort", abort)
+      resolve(() => {
+        active--
+        advance()
+      })
+    }
+    waiting.push(start)
+    signal?.addEventListener("abort", abort, { once: true })
+    advance()
+  })
+}
+
+function retryDelay(res, text, attempt) {
+  if (attempt >= 2 || ![429, 500, 502, 503, 504].includes(res.status)) return null
+  let body
+  try { body = JSON.parse(text) } catch {}
+  const hint = res.headers.get("retry-after") ?? body?.retry_after_seconds ?? body?.error?.retry_after_seconds
+  if (res.status === 429) {
+    if (/quota|exhausted|daily_limit|weekly_limit/i.test(text)) return null
+    if (hint == null && !/concurrency|busy|runs? limit/i.test(text)) return null
+  }
+  const ms = hint == null ? NaN : Number.isFinite(Number(hint)) ? Number(hint) * 1000 : Date.parse(hint) - Date.now()
+  if (ms > 20_000) return null // 不提前重试长时间限流
+  return ms >= 0 ? ms : 1000 * 2 ** attempt + Math.random() * 500
+}
+
+function conversationHeaders(headers) {
+  const incoming = new Headers(headers)
+  const id = incoming.get("x-freecode-conversation")
+  const created = incoming.get("x-freecode-conversation-created-at")
+  const valid = id && Number(created) > 0
+  return {
+    "x-freecode-conversation": valid ? id : crypto.randomUUID(),
+    "x-freecode-conversation-created-at": valid ? created : String(Date.now()),
+  }
+}
+
+async function sendTurn(account, body, conversation, version, signal) {
+  const turn = crypto.randomUUID()
+  const credentials = {
+    method: "POST", accessToken: authToken(account), dpopPrivateJwk: signingKey(account), version,
+  }
+  async function notify(action) {
+    try {
+      const res = await freecodeFetch(API_ORIGIN, TURN_PATH, {
+        ...credentials, body: { turn, action }, signal: AbortSignal.timeout(5000),
+        headers: { "x-freecode-surface": "desktop" },
+      })
+      await res.body?.cancel()
+    } catch {
+      // 上游会自行回收过期的 turn，清理失败不能覆盖原始响应。
+    }
+  }
+  let res
+  try {
+    res = await freecodeFetch(API_ORIGIN, INFERENCE_PATH, {
+      ...credentials, body, signal,
+      headers: {
+        accept: "text/event-stream",
+        "user-agent": "opencode/latest/2.5.1/cli",
+        "x-freecode-surface": "desktop",
+        "x-freecode-desktop-funded-catalog": "1",
+        ...conversation,
+        "x-freecode-account-turn": turn,
+      },
+    })
+  } finally {
+    if (!res?.ok || !res.body) await notify("release")
+  }
+  if (!res.ok || !res.body) return res
+
+  // 在流结束、出错或取消时归还远端名额，再让本地队列继续。
+  const timer = setInterval(() => void notify("renew"), 45_000)
+  timer.unref?.()
+  const reader = res.body.getReader()
+  let cleanup
+  function finish() {
+    clearInterval(timer)
+    return cleanup ??= notify("release")
+  }
+  const stream = new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read()
+        if (!done) return controller.enqueue(value)
+        await finish()
+        controller.close()
+      } catch (err) {
+        await finish()
+        controller.error(err)
+      }
+    },
+    async cancel(reason) {
+      await Promise.allSettled([reader.cancel(reason), finish()])
+    },
+  })
+  return new Response(stream, { headers: res.headers })
+}
+
 // ---------------------------------------------------------------- 插件
 
-export const FreecodePlugin = async (_input, options) => {
+export const FreecodePlugin = async (input, options) => {
   const version = options?.version || DESKTOP_VERSION
+  const sessions = createSessions(input?.client, version)
+  const conversations = new Map()
+  const acquire = createQueue(2)
+
+  async function complete(getAuth, request, init = {}) {
+    const signal = init.signal ?? request?.signal
+    let body
+    try {
+      const raw = init.body ?? (request instanceof Request ? request.body : null)
+      body = await new Response(raw).json()
+      if (!body || !Array.isArray(body.messages)) throw new Error()
+    } catch {
+      signal?.throwIfAborted()
+      return errorResponse(400, "请求体需要包含 messages 数组的 JSON 对象", "bad_request")
+    }
+
+    const conversation = conversationHeaders(init.headers ?? request?.headers)
+    const anthropic = buildAnthropicBody(body)
+    const release = await acquire(signal)
+    let streaming = false
+    try {
+      const account = await getAuth()
+      if (!authToken(account) || !sessionKey(account))
+        return errorResponse(401, "缺少 freecode 会话，请重新登录", "sign_in_required")
+      for (let attempt = 0; ; attempt++) {
+        const res = await sessions.request(account, (active) =>
+          sendTurn(active, anthropic, conversation, version, signal), signal)
+        if (res.ok && res.body) {
+          if (body.stream === false) return await collectCompletion(res.body, anthropic.model)
+          const stream = translateStream(res.body, anthropic.model, null, release)
+          streaming = true
+          return new Response(stream, {
+            headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+          })
+        }
+        if (res.ok) return errorResponse(502, "freecode 没有返回消息", "empty_response")
+        const text = await res.text()
+        const delay = retryDelay(res, text, attempt)
+        if (delay === null) return errorResponse(res.status, text || `freecode HTTP ${res.status}`)
+        await sleep(delay, undefined, { signal })
+      }
+    } catch (err) {
+      signal?.throwIfAborted()
+      if (err.signIn === "expired") return errorResponse(401, err.message, "sign_in_required")
+      return errorResponse(502, `freecode 请求失败：${err?.message || err}`, "upstream_unreachable")
+    } finally {
+      if (!streaming) release()
+    }
+  }
+
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
@@ -818,62 +1190,29 @@ export const FreecodePlugin = async (_input, options) => {
       }
     },
 
+    "chat.headers": async ({ model, sessionID }, out) => {
+      if (model?.providerID !== PROVIDER || !sessionID) return
+      const headers = conversations.get(sessionID) || remember(conversations, sessionID, conversationHeaders())
+      Object.assign(out.headers, headers)
+    },
+
     auth: {
       provider: PROVIDER,
       methods: [deviceMethod(version), deviceMethod(version, true), oauthMethod(version)],
       refreshLead: 5 * 60 * 1000,
+      refresh: sessions.refresh,
 
-      async refresh(auth) {
-        const refreshToken = auth?.refreshToken || auth?.refresh || auth?.metadata?.refreshToken
-        const dpopPrivateJwk = auth?.metadata?.dpopPrivateJwk
-        if (!refreshToken || !dpopPrivateJwk) {
-          throw Object.assign(new Error("会话里没有 refresh token 或 DPoP 密钥，请重新登录 freecode"), {
-            signIn: "expired",
-          })
-        }
-        let tokens
-        try {
-          tokens = await tokenRequest(
-            { grant_type: "refresh_token", refresh_token: refreshToken, client_id: CLIENT_ID },
-            dpopPrivateJwk,
-            version,
-          )
-        } catch (err) {
-          throw Object.assign(new Error(`freecode 拒绝了续期：${err.message}，请重新登录`), {
-            signIn: "expired",
-          })
-        }
-        const nextRefresh = tokens.refresh_token || refreshToken
-        return {
-          access: tokens.access_token,
-          key: tokens.access_token,
-          refresh: nextRefresh,
-          expires: Date.now() + Number(tokens.expires_in || 3600) * 1000,
-          metadata: { ...(auth.metadata || {}), refreshToken: nextRefresh, dpopPrivateJwk },
-        }
-      },
-
-      async usage(getAuth) {
+      async usage(getAuth, _provider, { signal } = {}) {
         const auth = typeof getAuth === "function" ? await getAuth() : getAuth
-        const token = authToken(auth)
-        if (!token || !auth?.metadata?.dpopPrivateJwk)
-          return { error: "尚未登录 freecode", windows: [] }
-        const opts = { accessToken: token, dpopPrivateJwk: auth.metadata.dpopPrivateJwk, version }
+        if (!authToken(auth) || !sessionKey(auth)) return { error: "尚未登录 freecode", windows: [] }
         const windows = []
-        // 并行 + 8 秒超时：magpie 额度刷新有 deadline，串行两请求容易超时
-        const get = async (pathName) => {
-          const res = await freecodeFetch(API_ORIGIN, pathName, {
-            ...opts,
-            signal: AbortSignal.timeout(8000),
-          })
-          return res.ok ? res.json().catch(() => null) : null
-        }
-        const [usageJ, modelsJ] = await Promise.allSettled([
-          get("/api/workspace/usage"),
-          get("/api/workspace/funded-models"),
-        ]).then((r) => r.map((x) => (x.status === "fulfilled" ? x.value : null)))
-        const today = usageJ?.usage?.today
-        if (today && Number.isFinite(today.usedRatio)) {
+        const deadline = withTimeout(signal, 8000)
+        const [daily, funded] = await Promise.allSettled([
+          sessions.json(auth, "/api/workspace/usage", deadline),
+          sessions.json(auth, MODELS_PATH, deadline),
+        ])
+        const today = daily.value?.usage?.today
+        if (Number.isFinite(today?.usedRatio)) {
           windows.push({
             name: "每日免费额度",
             used: Math.round(today.usedRatio * 10000) / 100,
@@ -881,89 +1220,50 @@ export const FreecodePlugin = async (_input, options) => {
             span: 86400,
           })
         }
-        const promo = modelsJ?.promotion
-        if (promo && Number.isFinite(promo.usedRatio)) {
+        const promo = funded.value?.promotion
+        if (Number.isFinite(promo?.usedRatio)) {
           windows.push({
-            name: `${promo.label || "Gemini Helium"} 促销额度`,
+            name: `${promo.label || promo.model || "Gemini Helium"} 促销额度`,
             used: Math.round(promo.usedRatio * 10000) / 100,
+            resetsAt: promo.resetsAt,
+            span: 7 * 86400,
             aside: true,
           })
         }
-        if (!windows.length)
-          return { plan: "freecode free", error: "额度接口暂不可用，模型调用不受影响", windows }
-        return {
-          plan: "freecode free",
-          user: auth?.metadata?.email || undefined,
-          windows,
+        if (!windows.length) {
+          const expired = [daily, funded].some((r) => r.reason?.signIn === "expired")
+          const error = expired ? "freecode 登录已失效，请重新登录"
+            : deadline.aborted ? "额度查询已取消或超时" : "额度接口暂不可用"
+          return { plan: "freecode free", error, windows }
         }
+        return { plan: "freecode free", user: auth.metadata?.email || auth.email || auth.accountId, windows }
       },
 
       async loader(getAuth) {
-        const initial = await getAuth()
-        if (!authToken(initial)) return {}
-        const conversationId = crypto.randomUUID()
-        return {
-          baseURL: API_ORIGIN,
-          async fetch(_input, init) {
-            let body
-            try {
-              const raw =
-                typeof init?.body === "string"
-                  ? init.body
-                  : init?.body
-                    ? new TextDecoder().decode(init.body)
-                    : "{}"
-              body = JSON.parse(raw)
-            } catch {
-              return errorResponse(400, "请求体不是合法 JSON", "bad_request")
-            }
-            const auth = await getAuth()
-            const token = authToken(auth)
-            const dpopPrivateJwk = auth?.metadata?.dpopPrivateJwk
-            if (!token || !dpopPrivateJwk)
-              return errorResponse(401, "缺少 freecode 会话，请重新登录", "sign_in_required")
-
-            const anthropicBody = buildAnthropicBody(body)
-            let res
-            try {
-              res = await freecodeFetch(API_ORIGIN, INFERENCE_PATH, {
-                method: "POST",
-                body: anthropicBody,
-                accessToken: token,
-                dpopPrivateJwk,
-                version,
-                signal: init?.signal,
-                headers: {
-                  accept: "text/event-stream",
-                  // 2026-12-27 服务端新门 desktop_client_required：推理请求须带桌面端引擎 UA
-                  // （opencode/latest/<engine>/cli），FreeCode/<version> UA 会被拒。实测仅此头决定放行。
-                  "user-agent": "opencode/latest/2.5.1/cli",
-                  "x-freecode-surface": "desktop",
-                  "x-freecode-desktop-funded-catalog": "1",
-                  "x-freecode-conversation": conversationId,
-                },
-              })
-            } catch (err) {
-              return errorResponse(502, `连不上 freecode: ${err?.message || err}`, "upstream_unreachable")
-            }
-            if (!res.ok) {
-              const text = await res.text().catch(() => "")
-              return errorResponse(res.status, text || `freecode HTTP ${res.status}`)
-            }
-            if (body.stream === false) return collectCompletion(res.body, anthropicBody.model)
-            return new Response(translateStream(res.body, anthropicBody.model), {
-              status: 200,
-              headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
-            })
-          },
-        }
+        if (!authToken(await getAuth())) return {}
+        return { baseURL: API_ORIGIN, fetch: (request, init) => complete(getAuth, request, init) }
       },
     },
 
     provider: {
       id: PROVIDER,
-      async models(provider) {
-        return { ...provider.models, ...BASE_MODELS }
+      async models(provider, { auth, signal } = {}) {
+        const models = { ...BASE_MODELS, ...provider?.models }
+        if (!authToken(auth) || !sessionKey(auth)) return models
+        try {
+          const catalog = await sessions.json(auth, MODELS_PATH, withTimeout(signal, 8000))
+          if (!Array.isArray(catalog?.models)) return models
+          for (const entry of catalog.models) {
+            const id = typeof entry?.id === "string" && entry.id.trim()
+            if (!id || Object.hasOwn(Object.prototype, id) || id === "prototype") continue
+            const base = BASE_MODELS[id] ?? { limit: { context: 200_000, output: 32_768 }, tool_call: true }
+            const label = typeof entry.label === "string" && entry.label.trim()
+            models[id] = { ...base, ...models[id], id, free: true, name: label || models[id]?.name || id }
+          }
+        } catch {
+          // 目录不可用时仍能离线列出内置模型和用户配置。
+        }
+        return models
       },
     },
   }

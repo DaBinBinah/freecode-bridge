@@ -3,6 +3,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { randomUUID } from "node:crypto"
 import { FreecodePlugin } from "./index.mjs"
 
 const plugin = await FreecodePlugin()
@@ -12,20 +13,27 @@ if (auth.type === "failed") {
   console.error("authorize failed:", auth.error)
   process.exit(1)
 }
-fs.writeFileSync(
-  path.join(import.meta.dirname, "login-url.txt"),
-  `${auth.url}\n${auth.instructions}\n`,
-  { mode: 0o600 },
-)
-console.log("verification url written, waiting for authorization…")
+console.log(auth.url)
+console.log(auth.instructions)
+// 兼容读取 login-url.txt 的脚本，安装目录只读时仍可在终端登录。
+try {
+  fs.writeFileSync(new URL("./login-url.txt", import.meta.url), `${auth.url}\n${auth.instructions}\n`, { mode: 0o600 })
+} catch {}
 const result = await auth.callback()
 if (result.type !== "success") {
   console.error("login failed:", result.error)
   process.exit(1)
 }
 const authFile = path.join(os.homedir(), ".config", "magpie", "plugin-auth.json")
-const existing = JSON.parse(fs.readFileSync(authFile, "utf8"))
-fs.copyFileSync(authFile, `${authFile}.bak-freecode`)
+fs.mkdirSync(path.dirname(authFile), { recursive: true, mode: 0o700 })
+let existing = {}
+if (fs.existsSync(authFile)) {
+  existing = JSON.parse(fs.readFileSync(authFile, "utf8"))
+  if (!existing || typeof existing !== "object" || Array.isArray(existing))
+    throw new Error("plugin-auth.json 格式异常，已保留原文件。")
+  fs.copyFileSync(authFile, `${authFile}.bak-freecode`)
+  fs.chmodSync(`${authFile}.bak-freecode`, 0o600)
+}
 existing.freecode = {
   type: "oauth",
   refresh: result.refresh,
@@ -34,5 +42,11 @@ existing.freecode = {
   accountId: result.accountId,
   metadata: result.metadata,
 }
-fs.writeFileSync(authFile, JSON.stringify(existing, null, 2), { mode: 0o600 })
+const temp = `${authFile}.${randomUUID()}.tmp`
+try {
+  fs.writeFileSync(temp, JSON.stringify(existing, null, 2), { mode: 0o600, flag: "wx" })
+  fs.renameSync(temp, authFile)
+} finally {
+  fs.rmSync(temp, { force: true })
+}
 console.log("signed in as", result.accountId)

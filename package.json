@@ -39,13 +39,13 @@
   "main": "./index.mjs",
   "name": "freecode-bridge",
   "type": "module",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/DaBinBinah/freecode-bridge.git"
   },
   "homepage": "https://github.com/DaBinBinah/freecode-bridge#readme",
   "scripts": {
-    "test": "node test/translate.test.mjs"
+    "test": "node --test"
   }
 }
