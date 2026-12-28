@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
+import { gunzipSync } from "node:zlib"
 import FreecodePlugin, { _internal } from "../index.mjs"
 
 const json = (body, status = 200, headers) => new Response(JSON.stringify(body), { status, headers })
@@ -412,4 +413,31 @@ test("默认输出预算和显式小预算兼容，旧模型 ID 仍可用", () =
   assert.equal(tiny.max_tokens, 512)
   assert.equal(tiny.thinking, undefined)
   assert.equal(build({ max_tokens: 50000 }).max_tokens, 32768)
+})
+
+test("续传 v2：上游宣告后才附带 freecode_attempt 与配对头和 gzip 压缩", async (t) => {
+  const { chat, by } = await fixture(t, () => new Response(
+    'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}\n\n',
+    { headers: { "content-type": "text/event-stream", "x-freecode-resume-protocol": "2" } },
+  ))
+  // 第一次请求尚未协商：不得带续传头。
+  await (await chat()).text()
+  const [first] = by("messages")
+  assert.equal(first.headers["x-freecode-resume-id"], undefined)
+  assert.equal(first.headers["x-freecode-resumable"], "1")
+
+  // 协商后，大请求以 gzip 发送并配对 freecode_attempt。
+  const big = JSON.stringify({ model: "free", stream: false, messages: [{ role: "user", content: "x".repeat(4096) }] })
+  await (await chat({ body: big })).json()
+  const second = by("messages")[1]
+  assert.equal(second.headers["content-encoding"], "gzip")
+  assert.equal(second.headers["x-freecode-resume-protocol"], "2")
+  const payload = JSON.parse(gunzipSync(second.body).toString("utf8"))
+  assert.equal(payload.freecode_attempt.id, second.headers["x-freecode-resume-id"])
+  assert.equal(payload.freecode_attempt.protocol, 2)
+  assert.equal(String(payload.freecode_attempt.created_at_ms), second.headers["x-freecode-resume-created-at"])
+
+  // 没有压缩的小请求仍不宣告续传。
+  await (await chat()).text()
+  assert.equal(by("messages")[2].headers["x-freecode-resume-id"], undefined)
 })

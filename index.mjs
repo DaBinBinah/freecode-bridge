@@ -27,6 +27,7 @@ import path from "node:path"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { setTimeout as sleep } from "node:timers/promises"
+import { gzipSync } from "node:zlib"
 
 const execFileAsync = promisify(execFile)
 
@@ -358,7 +359,7 @@ async function dpopProof(privateJwk, method, url, accessToken, { nonce, offset =
 // nonce 只在同一服务、同一登录密钥下复用，不保存私钥。
 const proofHints = new Map()
 
-async function freecodeFetch(origin, pathName, { method = "GET", form, body, accessToken, dpopPrivateJwk, headers, signal, version } = {}) {
+async function freecodeFetch(origin, pathName, { method = "GET", form, body, rawBody, accessToken, dpopPrivateJwk, headers, signal, version } = {}) {
   const url = `${origin}${pathName}`
   const finalHeaders = {
     accept: "application/json",
@@ -368,7 +369,7 @@ async function freecodeFetch(origin, pathName, { method = "GET", form, body, acc
   if (form) finalHeaders["content-type"] = "application/x-www-form-urlencoded"
   if (body !== undefined) finalHeaders["content-type"] = "application/json"
   if (accessToken) finalHeaders.authorization = `DPoP ${accessToken}`
-  const data = form ? new URLSearchParams(form).toString() : body !== undefined ? JSON.stringify(body) : undefined
+  const data = form ? new URLSearchParams(form).toString() : rawBody !== undefined ? rawBody : body !== undefined ? JSON.stringify(body) : undefined
   const key = `${origin}:${dpopPrivateJwk?.x}:${dpopPrivateJwk?.y}`
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted()
@@ -1163,6 +1164,23 @@ async function readInferenceProgress(response) {
   }
 }
 
+const MODEL_POST_GZIP_THRESHOLD_BYTES = 2 * 1024
+// 与官方桌面端一致的续传能力协商：初始关闭，由上游响应头宣告后开启。
+let serverSupportsResumeV2 = false
+let serverSupportsRequestGzip = false
+
+function negotiateResumeSupport(response) {
+  if (response.redirected) return
+  const resumeProtocol = response.headers.get("x-freecode-resume-protocol")
+  const requestEncoding = response.headers.get("x-freecode-request-encoding")
+  if (resumeProtocol === "2") {
+    serverSupportsResumeV2 = true
+    serverSupportsRequestGzip = true
+  } else if (requestEncoding?.split(",").some((v) => v.trim().toLowerCase() === "gzip")) {
+    serverSupportsRequestGzip = true
+  }
+}
+
 async function sendTurn(account, body, conversation, version, signal) {
   const turn = crypto.randomUUID()
   const credentials = {
@@ -1181,8 +1199,31 @@ async function sendTurn(account, body, conversation, version, signal) {
   }
   let res
   try {
+    // 只有上游明确宣告支持时才附带可续传负载；续传头必须与 body 里的 freecode_attempt 配对。
+    const attempt = serverSupportsResumeV2 ? { id: crypto.randomUUID(), protocol: 2, created_at_ms: Date.now() } : null
+    let payloadBody = body
+    let rawBody
+    const extraHeaders = {}
+    if (serverSupportsRequestGzip) {
+      const payload = attempt ? { ...body, freecode_attempt: attempt } : body
+      const raw = Buffer.from(JSON.stringify(payload), "utf8")
+      if (raw.byteLength >= MODEL_POST_GZIP_THRESHOLD_BYTES) {
+        const gz = gzipSync(raw, { level: 1 })
+        if (gz.byteLength < raw.byteLength) rawBody = gz
+      }
+    }
+    if (rawBody) {
+      payloadBody = undefined
+      extraHeaders["content-type"] = "application/json"
+      extraHeaders["content-encoding"] = "gzip"
+      if (attempt) {
+        extraHeaders["x-freecode-resume-id"] = attempt.id
+        extraHeaders["x-freecode-resume-protocol"] = "2"
+        extraHeaders["x-freecode-resume-created-at"] = String(attempt.created_at_ms)
+      }
+    }
     const upstream = await freecodeFetch(API_ORIGIN, INFERENCE_PATH, {
-      ...credentials, body, signal,
+      ...credentials, body: payloadBody, rawBody, signal,
       headers: {
         accept: "application/vnd.freecode.inference-progress, text/event-stream, application/json",
         "user-agent": "opencode/latest/2.5.1/cli",
@@ -1192,11 +1233,10 @@ async function sendTurn(account, body, conversation, version, signal) {
         "x-freecode-account-turn": turn,
         "x-freecode-inference-progress": "1",
         "x-freecode-resumable": "1",
-        "x-freecode-resume-id": crypto.randomUUID(),
-        "x-freecode-resume-protocol": "2",
-        "x-freecode-resume-created-at": String(Date.now()),
+        ...extraHeaders,
       },
     })
+    negotiateResumeSupport(upstream)
     res = await readInferenceProgress(upstream)
   } finally {
     if (!res?.ok || !res.body || isWebPage(res)) await notify("release")
