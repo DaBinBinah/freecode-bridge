@@ -1,4 +1,4 @@
-// opencode-freecode-auth — freecode provider plugin for magpie / OpenCode
+// freecode-bridge — freecode provider plugin for magpie / OpenCode
 //
 // 协议逆向自 freecode Desktop 0.1.0-rc.2039（resources/app/local/runtime.mjs）：
 //
@@ -30,7 +30,8 @@ import { setTimeout as sleep } from "node:timers/promises"
 
 const execFileAsync = promisify(execFile)
 
-const PROVIDER = "freecode"
+const PROVIDER = "freecode" // 登录记录与模型路由使用的固定 ID
+const PROVIDER_NAME = "freecode-bridge"
 const AUTH_ORIGIN = "https://auth.freecode.sh"
 const API_ORIGIN = "https://api.freecode.sh"
 const CLIENT_ID = "freecode-cli"
@@ -130,14 +131,36 @@ function errorResponse(status, text, code) {
   try {
     const j = JSON.parse(text)
     message = j?.error?.message || j?.message || j?.code || text
-    code = code || j?.error?.code || j?.code || j?.error?.type
+    code = code || j?.error?.code || j?.code || j?.error?.type || (j?.error === "desktop_client_required" ? j.error : undefined)
   } catch {}
-  if (status === 403 && /region/i.test(`${code} ${message}`))
+  if (status === 403 && code === "desktop_client_required")
+    message = "Freecode 要求使用最新版官方桌面端登录并发起请求（desktop_client_required）。"
+  else if (status === 403 && /region/i.test(`${code} ${message}`))
     message = `当前地区无法使用此模型，可尝试 freecode/free。原始提示：${message}`
   return new Response(
     JSON.stringify({ error: { message: String(message).slice(0, 1000), type: code || "freecode_error", code: code || null } }),
     { status, headers: { "content-type": "application/json" } },
   )
+}
+
+// 只有明确的验证标记或拦截页才算 Cloudflare 拒绝。普通 API 响应也可能有 cf-ray。
+function isWebPage(res) {
+  return res.headers.get("cf-mitigated") === "challenge" ||
+    /^text\/html\b/i.test(res.headers.get("content-type") || "")
+}
+
+function inferencePageError(res, text) {
+  const challenge = res.headers.get("cf-mitigated") === "challenge"
+  if (!isWebPage(res) && !/^\s*<(?:!doctype\s+html|html\b|head\b|title\b)/i.test(text)) return null
+  const blocked = res.status === 403 && /Attention Required!\s*\|\s*Cloudflare|Cloudflare Ray ID|cf-error-details/i.test(text)
+  if (challenge || blocked) {
+    const ray = res.headers.get("cf-ray") || text.match(/Cloudflare Ray ID:\s*(?:<[^>]*>\s*)*([a-f0-9]{16,32})\b/i)?.[1]
+    const reference = /^[a-f0-9]{16,32}(?:-[a-z]{3})?$/i.test(ray) ? ` Ray ID ${ray}。` : ""
+    const reason = challenge ? "Cloudflare 要求浏览器验证" : "Cloudflare 拦截了模型请求"
+    return errorResponse(403, `${reason}。${reference} 请使用 Freecode 官方客户端，或联系 team@freecode.sh 排查。`,
+      challenge ? "cloudflare_challenge" : "cloudflare_blocked")
+  }
+  return errorResponse(res.ok ? 502 : res.status, `Freecode 模型接口返回了网页（HTTP ${res.status}），请检查网络或服务状态。`, "upstream_html")
 }
 
 // ---------------------------------------------------------------- 客户端身份
@@ -683,9 +706,10 @@ function buildAnthropicBody(body) {
     merged.unshift({ role: "user", content: [{ type: "text", text: " " }] })
   }
 
+  const model = typeof body.model === "string" && body.model ? body.model.replace(/^freecode\//, "") : "free"
   const out = {
-    model: typeof body.model === "string" && body.model ? body.model.replace(/^freecode\//, "") : "free",
-    max_tokens: Math.min(Math.max(Number(body.max_tokens || body.max_completion_tokens || 8192), 1), 32_768),
+    model: model === "deepseek-4.1-flash" ? "free" : model,
+    max_tokens: Math.min(Math.max(Number(body.max_tokens || body.max_completion_tokens || 32_768), 1), 32_768),
     stream: true,
     messages: merged,
   }
@@ -712,7 +736,7 @@ function buildAnthropicBody(body) {
   }
 
   const effort = body.reasoning_effort || body.reasoning?.effort
-  if (effort && effort !== "none") {
+  if (effort && effort !== "none" && out.max_tokens > 1024) {
     const budget = { low: 2048, medium: 8192, high: 16384, xhigh: 24576 }[effort] || 8192
     out.thinking = { type: "enabled", budget_tokens: Math.min(budget, Math.max(out.max_tokens - 1024, 1024)) }
     delete out.temperature
@@ -748,7 +772,17 @@ function translateStream(upstreamBody, model, collect, onDone) {
   let buffer = ""
   let inputTokens = 0
   let outputTokens = 0
-  let stopReason = "end_turn"
+  let cacheRead = 0
+  let cacheWrite = 0
+  // 用量是累计值。部分模型在 message_delta 才补报真实输入，不能逐帧相加。
+  function accountUsage(usage) {
+    if (!usage) return
+    if (Number.isSafeInteger(usage.input_tokens)) inputTokens = Math.max(inputTokens, usage.input_tokens)
+    if (Number.isSafeInteger(usage.output_tokens)) outputTokens = Math.max(outputTokens, usage.output_tokens)
+    if (Number.isSafeInteger(usage.cache_read_input_tokens)) cacheRead = Math.max(cacheRead, usage.cache_read_input_tokens)
+    if (Number.isSafeInteger(usage.cache_creation_input_tokens)) cacheWrite = Math.max(cacheWrite, usage.cache_creation_input_tokens)
+  }
+  let stopReason
   const toolIndexByBlock = new Map()
   let nextToolIndex = 0
   const collected = collect ? { text: "", reasoning: "", toolCalls: [] } : null
@@ -785,10 +819,11 @@ function translateStream(upstreamBody, model, collect, onDone) {
               } catch {
                 continue
               }
+              accountUsage(ev.message?.usage)
+              accountUsage(ev.delta?.usage)
+              accountUsage(ev.usage)
               if (ev.type === "message_stop") break events
-              if (ev.type === "message_start") {
-                inputTokens = ev.message?.usage?.input_tokens || 0
-              } else if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
+              if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
                 const toolIndex = nextToolIndex++
                 toolIndexByBlock.set(ev.index, toolIndex)
                 const call = {
@@ -819,11 +854,14 @@ function translateStream(upstreamBody, model, collect, onDone) {
                 }
               } else if (ev.type === "message_delta") {
                 stopReason = ev.delta?.stop_reason || stopReason
-                outputTokens = ev.usage?.output_tokens ?? outputTokens
               } else if (ev.type === "error") throw new Error(ev.error?.message || ev.error?.type || "freecode 流式响应失败")
             }
           }
-          if (done) break
+          // 正常终止可由 message_stop、[DONE] 或最后一帧 stop_reason 表示。
+          if (done) {
+            if (!stopReason) throw new Error("Freecode 回复在结束标记前中断，未重发请求。")
+            break
+          }
         }
       } catch (err) {
         if (!cancelled) controller.error(err)
@@ -833,10 +871,12 @@ function translateStream(upstreamBody, model, collect, onDone) {
         onDone?.()
       }
       if (cancelled) return
+      const promptTokens = inputTokens + cacheRead + cacheWrite
       const usage = {
-        prompt_tokens: inputTokens,
+        prompt_tokens: promptTokens,
         completion_tokens: outputTokens,
-        total_tokens: inputTokens + outputTokens,
+        total_tokens: promptTokens + outputTokens,
+        ...(cacheRead ? { prompt_tokens_details: { cached_tokens: cacheRead } } : {}),
       }
       send(openaiChunk(model, {}, mapStopReason(stopReason), usage))
       send("data: [DONE]\n\n")
@@ -986,7 +1026,7 @@ function createSessions(client, version) {
     }
     signal?.throwIfAborted()
     let res = await send(active)
-    if (res.status === 401 && refreshToken(active)) {
+    if (res.status === 401 && !isWebPage(res) && refreshToken(active)) {
       await res.body?.cancel()
       signal?.throwIfAborted()
       const next = await recover(active)
@@ -1039,7 +1079,7 @@ function createQueue(limit) {
 }
 
 function retryDelay(res, text, attempt) {
-  if (attempt >= 2 || ![429, 500, 502, 503, 504].includes(res.status)) return null
+  if (attempt >= 2 || ![429, 500, 502, 503, 504, 529].includes(res.status)) return null
   let body
   try { body = JSON.parse(text) } catch {}
   const hint = res.headers.get("retry-after") ?? body?.retry_after_seconds ?? body?.error?.retry_after_seconds
@@ -1056,10 +1096,70 @@ function conversationHeaders(headers) {
   const incoming = new Headers(headers)
   const id = incoming.get("x-freecode-conversation")
   const created = incoming.get("x-freecode-conversation-created-at")
-  const valid = id && Number(created) > 0
+  const valid = /^ses_freecode_chat_[a-f0-9]{32}$/.test(id) && Number.isSafeInteger(Number(created)) && Number(created) > 0
   return {
-    "x-freecode-conversation": valid ? id : crypto.randomUUID(),
+    "x-freecode-conversation": valid ? id : "ses_freecode_chat_" + crypto.randomUUID().replaceAll("-", ""),
     "x-freecode-conversation-created-at": valid ? created : String(Date.now()),
+  }
+}
+
+// 参考 Jeffrey-done/opencode-freecode-auth 和 LuckerYan/magpie-plugin-freecode
+// 的进度协议。只解码逐行的控制记录，正文保持字节流，避免截断跨包的 UTF-8。
+async function readInferenceProgress(response) {
+  const contentType = response.headers.get("content-type") || ""
+  if (!response.ok || isWebPage(response) || !/\binference-progress\b/i.test(contentType)) return response
+  const reader = response.body?.getReader()
+  const pending = new Uint8Array(16384)
+  let size = 0
+  try {
+    if (!reader) throw new Error()
+    const decoder = new TextDecoder()
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) throw new Error()
+      let start = 0
+      while (start < value.length) {
+        const newline = value.indexOf(10, start)
+        const part = value.subarray(start, newline < 0 ? value.length : newline)
+        if (part.length > pending.length - size) throw new Error()
+        pending.set(part, size)
+        size += part.length
+        if (newline < 0) break
+        start = newline + 1
+        const line = decoder.decode(pending.subarray(0, size)).trim()
+        size = 0
+        if (!line) continue
+        const record = JSON.parse(line)
+        const { status } = record
+        if (status == null && (typeof record.queued === "boolean" || typeof record.fallback === "string")) continue
+        if (!Number.isInteger(status) || status < 200 || status > 599) throw new Error()
+        const headers = new Headers(record.headers || [])
+        for (const key of ["cf-ray", "retry-after"]) {
+          if (!headers.has(key) && response.headers.has(key)) headers.set(key, response.headers.get(key))
+        }
+        if ([204, 205, 304].includes(status)) {
+          await reader.cancel()
+          return new Response(null, { status, headers })
+        }
+        const tail = value.subarray(start)
+        const stream = new ReadableStream({
+          start(controller) {
+            if (tail.length) controller.enqueue(tail)
+          },
+          async pull(controller) {
+            const chunk = await reader.read()
+            if (chunk.done) controller.close()
+            else controller.enqueue(chunk.value)
+          },
+          cancel: (reason) => reader.cancel(reason),
+        })
+        return new Response(stream, { status, headers })
+      }
+    }
+  } catch (err) {
+    await reader?.cancel(err).catch(() => {})
+    if (err?.name === "AbortError") throw err
+    throw Object.assign(new Error("Freecode 推理进度响应无效或提前中断，未重发请求。"), { code: "invalid_progress" })
   }
 }
 
@@ -1081,21 +1181,27 @@ async function sendTurn(account, body, conversation, version, signal) {
   }
   let res
   try {
-    res = await freecodeFetch(API_ORIGIN, INFERENCE_PATH, {
+    const upstream = await freecodeFetch(API_ORIGIN, INFERENCE_PATH, {
       ...credentials, body, signal,
       headers: {
-        accept: "text/event-stream",
+        accept: "application/vnd.freecode.inference-progress, text/event-stream, application/json",
         "user-agent": "opencode/latest/2.5.1/cli",
         "x-freecode-surface": "desktop",
         "x-freecode-desktop-funded-catalog": "1",
         ...conversation,
         "x-freecode-account-turn": turn,
+        "x-freecode-inference-progress": "1",
+        "x-freecode-resumable": "1",
+        "x-freecode-resume-id": crypto.randomUUID(),
+        "x-freecode-resume-protocol": "2",
+        "x-freecode-resume-created-at": String(Date.now()),
       },
     })
+    res = await readInferenceProgress(upstream)
   } finally {
-    if (!res?.ok || !res.body) await notify("release")
+    if (!res?.ok || !res.body || isWebPage(res)) await notify("release")
   }
-  if (!res.ok || !res.body) return res
+  if (!res.ok || !res.body || isWebPage(res)) return res
 
   // 在流结束、出错或取消时归还远端名额，再让本地队列继续。
   const timer = setInterval(() => void notify("renew"), 45_000)
@@ -1156,7 +1262,8 @@ export const FreecodePlugin = async (input, options) => {
       for (let attempt = 0; ; attempt++) {
         const res = await sessions.request(account, (active) =>
           sendTurn(active, anthropic, conversation, version, signal), signal)
-        if (res.ok && res.body) {
+        if (res.ok && !isWebPage(res)) {
+          if (!res.body) return errorResponse(502, "freecode 没有返回消息", "empty_response")
           if (body.stream === false) return await collectCompletion(res.body, anthropic.model)
           const stream = translateStream(res.body, anthropic.model, null, release)
           streaming = true
@@ -1164,8 +1271,9 @@ export const FreecodePlugin = async (input, options) => {
             headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
           })
         }
-        if (res.ok) return errorResponse(502, "freecode 没有返回消息", "empty_response")
         const text = await res.text()
+        const pageError = inferencePageError(res, text)
+        if (pageError) return pageError
         const delay = retryDelay(res, text, attempt)
         if (delay === null) return errorResponse(res.status, text || `freecode HTTP ${res.status}`)
         await sleep(delay, undefined, { signal })
@@ -1173,6 +1281,7 @@ export const FreecodePlugin = async (input, options) => {
     } catch (err) {
       signal?.throwIfAborted()
       if (err.signIn === "expired") return errorResponse(401, err.message, "sign_in_required")
+      if (err.code === "invalid_progress") return errorResponse(502, err.message, err.code)
       return errorResponse(502, `freecode 请求失败：${err?.message || err}`, "upstream_unreachable")
     } finally {
       if (!streaming) release()
@@ -1182,11 +1291,13 @@ export const FreecodePlugin = async (input, options) => {
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
-      cfg.provider[PROVIDER] ??= {
-        name: "freecode",
+      const provider = cfg.provider[PROVIDER] ??= {
         npm: "@ai-sdk/openai-compatible",
         api: API_ORIGIN,
         models: { ...BASE_MODELS },
+      }
+      if (!provider.name || provider.name === PROVIDER || provider.name === "Freecode Bridge") {
+        provider.name = PROVIDER_NAME
       }
     },
 

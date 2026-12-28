@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
@@ -42,6 +42,24 @@ async function fixture(t, respond, client) {
   const by = (path) => calls.filter((call) => call.path === path)
   return { plugin, auth, loader, chat, by }
 }
+
+test("供应商与插件显示 freecode-bridge，保留原登录、路由 ID 和自定义名称", async () => {
+  const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+  const plugin = await FreecodePlugin()
+  assert.equal(manifest.magpie.name, "freecode-bridge")
+  assert.equal(plugin.auth.provider, "freecode")
+  assert.equal(plugin.provider.id, "freecode")
+  const cfg = {}
+  await plugin.config(cfg)
+  assert.deepEqual(Object.keys(cfg.provider), ["freecode"])
+  assert.equal(cfg.provider.freecode.name, manifest.magpie.name)
+  for (const name of ["freecode", "Freecode Bridge", "我的供应商"]) {
+    const old = { provider: { freecode: { name, models: { custom: {} } } } }
+    await plugin.config(old)
+    assert.equal(old.provider.freecode.name, name === "我的供应商" ? name : manifest.magpie.name)
+    assert.deepEqual(old.provider.freecode.models, { custom: {} })
+  }
+})
 
 test("模型目录补充新模型，保留内置上限和自定义配置，实际请求使用所选模型", async (t) => {
   const { plugin, auth, loader, by } = await fixture(t, ({ path }) => path === "messages" ? message() : json({
@@ -246,4 +264,152 @@ test("退避等待可以取消，取消后不再发起请求", { timeout: 2000 }
   controller.abort()
   await assert.rejects(response, { name: "AbortError" })
   assert.equal(by("messages").length, 1)
+})
+
+test("Cloudflare 拦截页仅返回简短原因和 Ray ID，不泄露页面、不刷新登录、不重试", async (t) => {
+  const { chat, by } = await fixture(t, () => new Response(
+    '<!DOCTYPE html><html><title>Attention Required! | Cloudflare</title>private-data</html>',
+    { status: 403, headers: { "Content-Type": "text/html; charset=UTF-8", "cf-ray": "abcdef0123456789-NRT" } },
+  ))
+  const res = await chat({ body: request("free", true) })
+  assert.equal(res.status, 403)
+  const { error } = await res.json()
+  assert.equal(error.code, "cloudflare_blocked")
+  assert.match(error.message, /abcdef0123456789-NRT/)
+  assert.doesNotMatch(error.message, /private-data|DOCTYPE|html/i)
+  assert.equal(by("messages").length, 1)
+  assert.equal(by("token").length, 0)
+  assert.equal(by("turn").length, 1)
+})
+
+test("缺少 HTML 响应头时识别拦截页面中的 Ray ID", async (t) => {
+  const { chat } = await fixture(t, () => new Response(
+    "<html>Cloudflare Ray ID: <strong>0123456789abcdef</strong></html>", { status: 403 },
+  ))
+  const { error } = await (await chat()).json()
+  assert.equal(error.code, "cloudflare_blocked")
+  assert.match(error.message, /0123456789abcdef/)
+})
+
+test("验证页不能作为模型输出，普通 HTML 故障不误判为 Cloudflare 拦截", async (t) => {
+  let challenge = true
+  const { chat, by } = await fixture(t, () => new Response("<html>private-data</html>", {
+    headers: challenge ? { "cf-mitigated": "challenge" } : { "content-type": "text/html" },
+  }))
+  const res = await chat()
+  assert.equal(res.status, 403)
+  assert.equal((await res.json()).error.code, "cloudflare_challenge")
+  challenge = false
+  const plain = await chat({ body: request("free", true) })
+  assert.equal(plain.status, 502)
+  const { error } = await plain.json()
+  assert.equal(error.code, "upstream_html")
+  assert.doesNotMatch(error.message, /private-data|Cloudflare/i)
+  assert.equal(by("turn").length, 2)
+})
+
+test("带 cf-ray 的 Freecode 业务错误仍保留 desktop_client_required", async (t) => {
+  const { chat } = await fixture(t, () => json(
+    { error: { code: "desktop_client_required", message: "Open the latest Freecode Desktop app" } },
+    403, { "cf-ray": "abcdef0123456789-NRT" },
+  ))
+  const { error } = await (await chat()).json()
+  assert.equal(error.code, "desktop_client_required")
+  assert.match(error.message, /桌面端/)
+  assert.doesNotMatch(error.message, /Cloudflare/)
+})
+
+const progressType = "application/vnd.freecode.inference-progress; charset=utf-8"
+const progress = (payload) => new Response(payload, { headers: { "content-type": progressType } })
+
+test("进度记录和正文可以跨包，中文、缓存和尾帧补报的用量不丢失", async (t) => {
+  const prefix = '{"queued":true}\r\n{"queued":false}\n{"status":200,"headers":[["content-type","text/event-stream"]]}\n'
+  const events = [
+    { type: "message_start", message: { usage: { input_tokens: 0, cache_read_input_tokens: 9 } } },
+    { type: "content_block_delta", delta: { type: "text_delta", text: "你好" } },
+    { type: "message_delta", delta: { usage: { input_tokens: 21, cache_creation_input_tokens: 3 } }, usage: { output_tokens: 2 } },
+    { type: "message_stop", usage: { input_tokens: 21, output_tokens: 4 } },
+  ]
+  const bytes = Buffer.from(prefix + events.map((ev) => "data: " + JSON.stringify(ev) + "\n\n").join(""))
+  const { chat, by } = await fixture(t, () => progress(new ReadableStream({
+    start(controller) {
+      const cut = bytes.indexOf("你") + 1
+      for (const piece of [bytes.subarray(0, 4), bytes.subarray(4, cut), bytes.subarray(cut)]) controller.enqueue(piece)
+      controller.close()
+    },
+  })))
+  const result = await (await chat({ body: request("freecode/deepseek-4.1-flash") })).json()
+  assert.equal(result.choices[0].message.content, "你好")
+  assert.deepEqual(result.usage, {
+    prompt_tokens: 33, completion_tokens: 4, total_tokens: 37, prompt_tokens_details: { cached_tokens: 9 },
+  })
+  const [sent] = by("messages")
+  assert.equal(JSON.parse(sent.body).model, "free")
+  assert.equal(sent.headers["x-freecode-inference-progress"], "1")
+  assert.match(sent.headers["x-freecode-conversation"], /^ses_freecode_chat_[0-9a-f]{32}$/)
+  assert.equal(by("turn").length, 1)
+})
+
+test("外层 200 不会掩盖内部 403，过载 529 使用内部重试时间", async (t) => {
+  const { chat, by } = await fixture(t, () => {
+    if (by("messages").length === 1)
+      return progress('{"status":529,"headers":[["retry-after","0"]]}\n{"error":"overloaded"}')
+    return progress('{"status":403,"headers":[["content-type","application/json"]]}\n{"error":{"code":"desktop_client_required"}}')
+  })
+  const res = await chat({ body: request("free", true) })
+  assert.equal(res.status, 403)
+  assert.equal((await res.json()).error.code, "desktop_client_required")
+  assert.equal(by("messages").length, 2)
+  assert.equal(by("turn").length, 2)
+  assert.equal(by("token").length, 0)
+})
+
+test("损坏、超长和缺少状态的进度记录只报错一次，下一次正常请求仍可用", async (t) => {
+  const invalid = ['{"queued":true}\n', '{"status":700}\n', "z".repeat(16385), 'private-data\n']
+  const { chat, by } = await fixture(t, () => invalid.length ? progress(invalid.shift()) : message())
+  for (let i = 0; i < 4; i++) {
+    const res = await chat()
+    assert.equal(res.status, 502)
+    const { error } = await res.json()
+    assert.equal(error.code, "invalid_progress")
+    assert.doesNotMatch(error.message, /private-data/)
+  }
+  assert.equal((await chat()).status, 200)
+  assert.equal(by("messages").length, 5)
+  assert.equal(by("turn").length, 5)
+})
+
+test("取消进度封装后的流会关闭上游并释放名额", { timeout: 2000 }, async (t) => {
+  let cancelled = 0
+  const { chat, by } = await fixture(t, () => progress(new ReadableStream({
+    start(controller) {
+      controller.enqueue(Buffer.from('{"queued":true}\n{"status":200,"headers":[]}\n'))
+    },
+    cancel() { cancelled++ },
+  })))
+  const res = await chat({ body: request("free", true) })
+  await res.body.cancel()
+  assert.equal(cancelled, 1)
+  assert.equal(by("turn").length, 1)
+})
+
+test("进度流已经返回 200 但正文被截断时停止并释放，不把残缺回复当作成功", async (t) => {
+  const { chat, by } = await fixture(t, () => progress(
+    '{"status":200,"headers":[]}\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"前半段"}}\n\n',
+  ))
+  const res = await chat()
+  assert.equal(res.status, 502)
+  assert.match((await res.json()).error.message, /中断/)
+  assert.equal(by("messages").length, 1)
+  assert.equal(by("turn").length, 1)
+})
+
+test("默认输出预算和显式小预算兼容，旧模型 ID 仍可用", () => {
+  const build = (opts) => _internal.buildAnthropicBody({ model: "free", messages: [], ...opts })
+  assert.equal(build({}).max_tokens, 32768)
+  assert.equal(build({ model: "freecode/free" }).model, "free")
+  const tiny = build({ max_completion_tokens: 512, reasoning_effort: "high" })
+  assert.equal(tiny.max_tokens, 512)
+  assert.equal(tiny.thinking, undefined)
+  assert.equal(build({ max_tokens: 50000 }).max_tokens, 32768)
 })
