@@ -347,6 +347,9 @@ test("进度记录和正文可以跨包，中文、缓存和尾帧补报的用�
   assert.equal(JSON.parse(sent.body).model, "free")
   assert.equal(sent.headers["x-freecode-inference-progress"], "1")
   assert.match(sent.headers["x-freecode-conversation"], /^ses_freecode_chat_[0-9a-f]{32}$/)
+  // 请求体里没有 freecode_attempt，就不能宣告可续传，否则上游直接 400。
+  for (const header of ["x-freecode-resume-id", "x-freecode-resume-protocol", "x-freecode-resume-created-at"])
+    assert.equal(sent.headers[header], undefined)
   assert.equal(by("turn").length, 1)
 })
 
