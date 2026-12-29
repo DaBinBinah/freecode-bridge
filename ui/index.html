@@ -38,6 +38,8 @@
   .row > span { color:var(--muted); }
   code { font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:var(--bg); border-radius:8px; padding:6px 10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   details .note { margin-top:14px; }
+  .about h2 { font-size:14px; }
+  .about p { margin:8px 0 0; color:var(--muted); font-size:13px; line-height:1.7; }
 </style>
 </head>
 <body>
@@ -82,6 +84,12 @@
     <div class="row"><span>Server URL</span><code id="mcpUrl"></code><button data-copy="mcpUrl">复制</button></div>
     <p class="note"><button id="relink">重新连接</button>　<span id="version"></span></p>
   </details>
+
+  <section class="about">
+    <h2>项目说明</h2>
+    <p>12 月 25 号上线的 V1.0 版本，这个反代插件保留了广告功能，因为广告是 Freecode 的收入来源。</p>
+    <p>12 月 29 号，创始人在推特直接联系了我。我们沟通下来，我觉得这个人也很真诚。因为虽然说也有广告，但是广告不是在客户端直接呈现的话，广告主这边是不会给他广告费用的。所以今天开始，把这个插件改成 MCP 调用方式。MCP 与反代不一样，MCP 工具是模拟网页操作 AI。</p>
+  </section>
 </main>
 <script>
   const TOKEN = "__UI_TOKEN__"
