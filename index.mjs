@@ -473,8 +473,14 @@ async function startCallbackServer(expectedState) {
     settle = resolve
   })
   const server = http.createServer((req, res) => {
-    const url = new URL(req.url || "/", "http://127.0.0.1")
-    if (url.pathname !== "/callback") {
+    let url
+    try {
+      url = new URL(req.url || "/", "http://127.0.0.1")
+    } catch {
+      res.writeHead(400).end()
+      return
+    }
+    if (req.method !== "GET" || url.pathname !== "/callback") {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" })
       res.end("Not found")
       return
@@ -482,13 +488,17 @@ async function startCallbackServer(expectedState) {
     const code = url.searchParams.get("code")
     const state = url.searchParams.get("state")
     const error = url.searchParams.get("error_description") || url.searchParams.get("error")
-    const ok = Boolean(code) && state === expectedState
+    if (state !== expectedState || !settle) {
+      res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" }).end("无效的登录回调")
+      return
+    }
+    const ok = Boolean(code) && !error
     res.writeHead(ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8" })
     res.end(callbackPage(ok))
     settle?.(
       ok
         ? { ok: true, code }
-        : { ok: false, error: error || (state !== expectedState ? "state 不匹配" : "回调里没有 code") },
+        : { ok: false, error: error || "回调里没有 code" },
     )
     settle = null
   })
@@ -503,6 +513,7 @@ async function startCallbackServer(expectedState) {
   const timer = setTimeout(() => {
     settle?.({ ok: false, error: "等待浏览器登录超时" })
     settle = null
+    server.close()
   }, LOGIN_TIMEOUT_MS)
   return {
     redirectUri: `http://127.0.0.1:${port}/callback`,
@@ -541,11 +552,12 @@ function deviceMethod(version, manual = false) {
       }
       let intervalMs = Math.max(Number(flow.interval) || 5, 1) * 1000
       const deadline = Date.now() + (Number(flow.expires_in) || 600) * 1000
+      const firstLogin = "新账号如无法批准设备，请先到 https://freecode.sh/app 完成首次设置。"
       return {
         url: flow.verification_uri_complete || flow.verification_uri,
         instructions: manual
-          ? `复制上面的链接，到你想用的浏览器/账号里打开，确认设备码 ${flow.user_code} 后点 connect this computer。插件不会自动打开浏览器。`
-          : `打开链接登录 freecode，并输入设备码 ${flow.user_code}。`,
+          ? `复制上面的链接，到你想用的浏览器/账号里打开，确认设备码 ${flow.user_code} 后点 connect this computer。插件不会自动打开浏览器。${firstLogin}`
+          : `打开链接登录 freecode，并输入设备码 ${flow.user_code}。${firstLogin}`,
         method: "auto",
         // opened: true = magpie 不要自动打开浏览器，用户自己复制链接选账号
         ...(manual ? { opened: true } : {}),
@@ -726,13 +738,13 @@ function buildAnthropicBody(body) {
       description: t.function.description || "",
       input_schema: t.function.parameters || { type: "object", properties: {} },
     }))
-  if (tools.length) {
+  if (tools.length && body.tool_choice !== "none") {
     out.tools = tools
     const tc = body.tool_choice
     if (tc === "required") out.tool_choice = { type: "any" }
     else if (tc && typeof tc === "object" && tc.function?.name)
       out.tool_choice = { type: "tool", name: tc.function.name }
-    else if (tc !== "none") out.tool_choice = { type: "auto" }
+    else out.tool_choice = { type: "auto" }
   }
 
   const effort = body.reasoning_effort || body.reasoning?.effort
@@ -747,16 +759,22 @@ function buildAnthropicBody(body) {
 
 // ---------------------------------------------------------------- Anthropic SSE -> OpenAI
 
-function openaiChunk(model, delta, finishReason, usage) {
-  const chunk = {
-    id: `chatcmpl-${crypto.randomUUID().replace(/-/g, "")}`,
-    object: "chat.completion.chunk",
-    created: Math.floor(Date.now() / 1000),
-    model,
-    choices: [{ index: 0, delta, finish_reason: finishReason || null }],
+// 不用每帧遗留一个未到期的定时器。读取超时由调用方统一取消并释放并发名额。
+async function readWithin(reader, ms, message) {
+  const timeout = () => Object.assign(new Error(message), { code: "upstream_timeout" })
+  if (ms <= 0) throw timeout()
+  let timer
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(timeout()), ms)
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    clearTimeout(timer)
   }
-  if (usage) chunk.usage = usage
-  return `data: ${JSON.stringify(chunk)}\n\n`
 }
 
 function mapStopReason(reason) {
@@ -766,7 +784,19 @@ function mapStopReason(reason) {
 }
 
 // 把上游 Anthropic SSE 流翻译成 OpenAI chunk 流；collect 时同时攒整包
-function translateStream(upstreamBody, model, collect, onDone) {
+function translateStream(upstreamBody, model, collect, onDone, {
+  includeUsage = false, heartbeatMs = 15_000, idleMs = 900_000,
+} = {}) {
+  const meta = {
+    id: `chatcmpl-${crypto.randomUUID().replaceAll("-", "")}`,
+    object: "chat.completion.chunk",
+    created: Math.floor(Date.now() / 1000),
+    model,
+  }
+  const chunk = (delta, finish_reason = null, usage) => {
+    const choices = delta === null ? [] : [{ index: 0, delta, finish_reason }]
+    return `data: ${JSON.stringify({ ...meta, choices, usage })}\n\n`
+  }
   const enc = new TextEncoder()
   const dec = new TextDecoder()
   let buffer = ""
@@ -796,11 +826,21 @@ function translateStream(upstreamBody, model, collect, onDone) {
       return cancellation = reader.cancel(reason)
     },
     async start(controller) {
-      const send = (s) => { if (!cancelled) controller.enqueue(enc.encode(s)) }
-      send(openaiChunk(model, { role: "assistant", content: "" }))
+      let lastSend = Date.now()
+      const send = (s) => {
+        if (cancelled) return
+        lastSend = Date.now()
+        controller.enqueue(enc.encode(s))
+      }
+      // 仅发送 SSE 注释，不把等待时间写入模型的回答或思考内容。
+      const heartbeat = collect ? null : setInterval(() => {
+        if (Date.now() - lastSend >= heartbeatMs) send(": keep-alive\n\n")
+      }, heartbeatMs)
+      heartbeat?.unref?.()
+      send(chunk({ role: "assistant", content: "" }))
       try {
         events: for (;;) {
-          const { done, value } = await reader.read()
+          const { done, value } = await readWithin(reader, idleMs, "Freecode 回复长时间没有数据，已停止等待。")
           if (cancelled) break
           buffer += done ? dec.decode() + "\n\n" : dec.decode(value, { stream: true })
           buffer = buffer.replaceAll("\r\n", "\n")
@@ -808,54 +848,56 @@ function translateStream(upstreamBody, model, collect, onDone) {
           while ((idx = buffer.indexOf("\n\n")) >= 0) {
             const rawEvent = buffer.slice(0, idx)
             buffer = buffer.slice(idx + 2)
-            for (const line of rawEvent.split("\n")) {
-              if (!line.startsWith("data:")) continue
-              const data = line.slice(5).trim()
-              if (!data) continue
-              if (data === "[DONE]") break events
-              let ev
-              try {
-                ev = JSON.parse(data)
-              } catch {
-                continue
-              }
-              accountUsage(ev.message?.usage)
-              accountUsage(ev.delta?.usage)
-              accountUsage(ev.usage)
-              if (ev.type === "message_stop") break events
-              if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
-                const toolIndex = nextToolIndex++
-                toolIndexByBlock.set(ev.index, toolIndex)
-                const call = {
-                  index: toolIndex,
-                  id: ev.content_block.id,
-                  type: "function",
-                  function: { name: ev.content_block.name, arguments: "" },
-                }
-                if (collected) collected.toolCalls.push({ ...call, function: { ...call.function } })
-                send(openaiChunk(model, { tool_calls: [call] }))
-              } else if (ev.type === "content_block_delta") {
-                const d = ev.delta || {}
-                if (d.type === "text_delta" && d.text) {
-                  if (collected) collected.text += d.text
-                  send(openaiChunk(model, { content: d.text }))
-                } else if (d.type === "thinking_delta" && d.thinking) {
-                  if (collected) collected.reasoning += d.thinking
-                  send(openaiChunk(model, { reasoning_content: d.thinking }))
-                } else if (d.type === "input_json_delta" && d.partial_json) {
-                  const toolIndex = toolIndexByBlock.get(ev.index) ?? 0
-                  if (collected?.toolCalls[toolIndex])
-                    collected.toolCalls[toolIndex].function.arguments += d.partial_json
-                  send(
-                    openaiChunk(model, {
-                      tool_calls: [{ index: toolIndex, function: { arguments: d.partial_json } }],
-                    }),
-                  )
-                }
-              } else if (ev.type === "message_delta") {
-                stopReason = ev.delta?.stop_reason || stopReason
-              } else if (ev.type === "error") throw new Error(ev.error?.message || ev.error?.type || "freecode 流式响应失败")
+            const data = rawEvent.split("\n").filter((line) => line.startsWith("data:"))
+              .map((line) => line.slice(5).trimStart()).join("\n").trim()
+            if (!data) continue
+            if (data === "[DONE]") break events
+            let ev
+            try {
+              ev = JSON.parse(data)
+            } catch {
+              continue
             }
+            accountUsage(ev.message?.usage)
+            accountUsage(ev.delta?.usage)
+            accountUsage(ev.usage)
+            if (ev.type === "message_stop") break events
+            if (ev.type === "content_block_start" && ev.content_block?.type === "tool_use") {
+              const toolIndex = nextToolIndex++
+              toolIndexByBlock.set(ev.index, toolIndex)
+              const call = {
+                index: toolIndex,
+                id: ev.content_block.id,
+                type: "function",
+                function: {
+                  name: ev.content_block.name,
+                  arguments: Object.keys(ev.content_block.input ?? {}).length ? JSON.stringify(ev.content_block.input) : "",
+                },
+              }
+              if (collected) collected.toolCalls.push({ ...call, function: { ...call.function } })
+              send(chunk({ tool_calls: [call] }))
+            } else if (ev.type === "content_block_delta") {
+              const d = ev.delta || {}
+              if (d.type === "text_delta" && d.text) {
+                if (collected) collected.text += d.text
+                send(chunk({ content: d.text }))
+              } else if (d.type === "thinking_delta" && d.thinking) {
+                if (collected) collected.reasoning += d.thinking
+                send(chunk({ reasoning_content: d.thinking }))
+              } else if (d.type === "input_json_delta" && d.partial_json) {
+                const toolIndex = toolIndexByBlock.get(ev.index)
+                if (toolIndex === undefined) continue
+                if (collected?.toolCalls[toolIndex])
+                  collected.toolCalls[toolIndex].function.arguments += d.partial_json
+                send(
+                  chunk({
+                    tool_calls: [{ index: toolIndex, function: { arguments: d.partial_json } }],
+                  }),
+                )
+              }
+            } else if (ev.type === "message_delta") {
+              stopReason = ev.delta?.stop_reason || stopReason
+            } else if (ev.type === "error") throw new Error(ev.error?.message || ev.error?.type || "freecode 流式响应失败")
           }
           // 正常终止可由 message_stop、[DONE] 或最后一帧 stop_reason 表示。
           if (done) {
@@ -867,6 +909,7 @@ function translateStream(upstreamBody, model, collect, onDone) {
         if (!cancelled) controller.error(err)
         return
       } finally {
+        clearInterval(heartbeat)
         await (cancellation || reader.cancel()).catch(() => {})
         onDone?.()
       }
@@ -878,7 +921,8 @@ function translateStream(upstreamBody, model, collect, onDone) {
         total_tokens: promptTokens + outputTokens,
         ...(cacheRead ? { prompt_tokens_details: { cached_tokens: cacheRead } } : {}),
       }
-      send(openaiChunk(model, {}, mapStopReason(stopReason), usage))
+      send(chunk({}, mapStopReason(stopReason), includeUsage ? undefined : usage))
+      if (includeUsage) send(chunk(null, null, usage))
       send("data: [DONE]\n\n")
       if (collected) {
         collected.usage = usage
@@ -1105,17 +1149,18 @@ function conversationHeaders(headers) {
 
 // 参考 Jeffrey-done/opencode-freecode-auth 和 LuckerYan/magpie-plugin-freecode
 // 的进度协议。只解码逐行的控制记录，正文保持字节流，避免截断跨包的 UTF-8。
-async function readInferenceProgress(response) {
+async function readInferenceProgress(response, timeoutMs = 600_000) {
   const contentType = response.headers.get("content-type") || ""
   if (!response.ok || isWebPage(response) || !/\binference-progress\b/i.test(contentType)) return response
   const reader = response.body?.getReader()
   const pending = new Uint8Array(16384)
+  const deadline = performance.now() + timeoutMs
   let size = 0
   try {
     if (!reader) throw new Error()
     const decoder = new TextDecoder()
     for (;;) {
-      const { value, done } = await reader.read()
+      const { value, done } = await readWithin(reader, deadline - performance.now(), "Freecode 排队超时，已取消请求。")
       if (done) throw new Error()
       let start = 0
       while (start < value.length) {
@@ -1158,7 +1203,7 @@ async function readInferenceProgress(response) {
     }
   } catch (err) {
     await reader?.cancel(err).catch(() => {})
-    if (err?.name === "AbortError") throw err
+    if (err?.name === "AbortError" || err?.code === "upstream_timeout") throw err
     throw Object.assign(new Error("Freecode 推理进度响应无效或提前中断，未重发请求。"), { code: "invalid_progress" })
   }
 }
@@ -1190,11 +1235,8 @@ async function sendTurn(account, body, conversation, version, signal) {
         "x-freecode-desktop-funded-catalog": "1",
         ...conversation,
         "x-freecode-account-turn": turn,
+        // 只订阅进度。插件不保存断点，不能声明带有恢复载荷的请求。
         "x-freecode-inference-progress": "1",
-        "x-freecode-resumable": "1",
-        "x-freecode-resume-id": crypto.randomUUID(),
-        "x-freecode-resume-protocol": "2",
-        "x-freecode-resume-created-at": String(Date.now()),
       },
     })
     res = await readInferenceProgress(upstream)
@@ -1204,13 +1246,15 @@ async function sendTurn(account, body, conversation, version, signal) {
   if (!res.ok || !res.body || isWebPage(res)) return res
 
   // 在流结束、出错或取消时归还远端名额，再让本地队列继续。
-  const timer = setInterval(() => void notify("renew"), 45_000)
+  // 已经发出的续约必须在释放前结束，避免两者乱序到达。
+  let renewing = Promise.resolve()
+  const timer = setInterval(() => { renewing = notify("renew") }, 45_000)
   timer.unref?.()
   const reader = res.body.getReader()
   let cleanup
   function finish() {
     clearInterval(timer)
-    return cleanup ??= notify("release")
+    return cleanup ??= renewing.then(() => notify("release"))
   }
   const stream = new ReadableStream({
     async pull(controller) {
@@ -1241,18 +1285,18 @@ export const FreecodePlugin = async (input, options) => {
 
   async function complete(getAuth, request, init = {}) {
     const signal = init.signal ?? request?.signal
-    let body
+    let body, anthropic
     try {
       const raw = init.body ?? (request instanceof Request ? request.body : null)
       body = await new Response(raw).json()
-      if (!body || !Array.isArray(body.messages)) throw new Error()
+      if (!Array.isArray(body?.messages) || (body.tools != null && !Array.isArray(body.tools))) throw new Error()
+      anthropic = buildAnthropicBody(body)
     } catch {
       signal?.throwIfAborted()
-      return errorResponse(400, "请求体需要包含 messages 数组的 JSON 对象", "bad_request")
+      return errorResponse(400, "请检查请求体的 JSON 格式、messages 和 tools 数组", "bad_request")
     }
 
     const conversation = conversationHeaders(init.headers ?? request?.headers)
-    const anthropic = buildAnthropicBody(body)
     const release = await acquire(signal)
     let streaming = false
     try {
@@ -1265,7 +1309,9 @@ export const FreecodePlugin = async (input, options) => {
         if (res.ok && !isWebPage(res)) {
           if (!res.body) return errorResponse(502, "freecode 没有返回消息", "empty_response")
           if (body.stream === false) return await collectCompletion(res.body, anthropic.model)
-          const stream = translateStream(res.body, anthropic.model, null, release)
+          const stream = translateStream(res.body, anthropic.model, null, release, {
+            includeUsage: body.stream_options?.include_usage === true,
+          })
           streaming = true
           return new Response(stream, {
             headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
@@ -1281,6 +1327,7 @@ export const FreecodePlugin = async (input, options) => {
     } catch (err) {
       signal?.throwIfAborted()
       if (err.signIn === "expired") return errorResponse(401, err.message, "sign_in_required")
+      if (err.code === "upstream_timeout") return errorResponse(504, err.message, err.code)
       if (err.code === "invalid_progress") return errorResponse(502, err.message, err.code)
       return errorResponse(502, `freecode 请求失败：${err?.message || err}`, "upstream_unreachable")
     } finally {
@@ -1386,6 +1433,7 @@ export const _internal = {
   buildAnthropicBody,
   contentToAnthropic,
   translateStream,
+  readInferenceProgress,
   machineIdentityHeader,
   generateDpopPrivateJwk,
   dpopProof,

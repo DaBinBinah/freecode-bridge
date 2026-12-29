@@ -346,6 +346,8 @@ test("进度记录和正文可以跨包，中文、缓存和尾帧补报的用�
   const [sent] = by("messages")
   assert.equal(JSON.parse(sent.body).model, "free")
   assert.equal(sent.headers["x-freecode-inference-progress"], "1")
+  assert.deepEqual(Object.keys(sent.headers).filter((key) => key.startsWith("x-freecode-resum")), [])
+  assert.equal(JSON.parse(sent.body).freecode_attempt, undefined)
   assert.match(sent.headers["x-freecode-conversation"], /^ses_freecode_chat_[0-9a-f]{32}$/)
   assert.equal(by("turn").length, 1)
 })
@@ -412,4 +414,110 @@ test("默认输出预算和显式小预算兼容，旧模型 ID 仍可用", () =
   assert.equal(tiny.max_tokens, 512)
   assert.equal(tiny.thinking, undefined)
   assert.equal(build({ max_tokens: 50000 }).max_tokens, 32768)
+})
+
+test("流式回复合并多行 data、复用 ID，并按 include_usage 单独发送用量", async (t) => {
+  const { chat } = await fixture(t, () => new Response([
+    ': keep-alive\r\n\r\n',
+    'data: {"type":"content_block_delta",\r\ndata: "delta":{"type":"text_delta","text":"南京"}}\r\n\r\n',
+    'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":3,"output_tokens":4}}\n\n',
+    'data: [DONE]\n\n',
+  ].join("")))
+  const res = await chat({ body: JSON.stringify({ messages: [], stream: true, stream_options: { include_usage: true } }) })
+  const parts = (await res.text()).trim().split("\n\n")
+  assert.equal(parts.pop(), "data: [DONE]")
+  const frames = parts.map((s) => JSON.parse(s.slice(6)))
+  assert.equal(new Set(frames.map((f) => f.id)).size, 1)
+  assert.equal(new Set(frames.map((f) => f.created)).size, 1)
+  assert.equal(frames[1].choices[0].delta.content, "南京")
+  assert.equal(frames.at(-2).choices[0].finish_reason, "stop")
+  assert.equal(frames.at(-2).usage, undefined)
+  assert.deepEqual(frames.at(-1).choices, [])
+  assert.equal(frames.at(-1).usage.total_tokens, 7)
+})
+
+test("工具初始参数和后续分片分别归属对应工具，未知分片不写入首个工具", async (t) => {
+  const events = [
+    { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "a", name: "foo", input: { n: 7 } } },
+    { type: "content_block_start", index: 3, content_block: { type: "tool_use", id: "b", name: "bar", input: {} } },
+    { type: "content_block_delta", index: 9, delta: { type: "input_json_delta", partial_json: "wrong" } },
+    { type: "content_block_delta", index: 3, delta: { type: "input_json_delta", partial_json: '{"x":8}' } },
+    { type: "message_delta", delta: { stop_reason: "tool_use" } },
+    { type: "message_stop" },
+  ]
+  const { chat } = await fixture(t, () => new Response(events.map((e) => "data: " + JSON.stringify(e) + "\n\n").join("")))
+  const result = (await (await chat()).json()).choices[0]
+  assert.equal(result.finish_reason, "tool_calls")
+  assert.deepEqual(result.message.tool_calls.map((c) => JSON.parse(c.function.arguments)), [{ n: 7 }, { x: 8 }])
+})
+
+test("禁止工具调用时省略工具，错误参数在本地返回 400", async (t) => {
+  const { chat, by } = await fixture(t, () => message())
+  const body = { messages: [], tools: [{ type: "function", function: { name: "ignored" } }], tool_choice: "none" }
+  const sent = _internal.buildAnthropicBody(body)
+  assert.equal(sent.tools, undefined)
+  assert.equal(sent.tool_choice, undefined)
+  assert.equal((await chat({ body: JSON.stringify({ messages: [], tools: {} }) })).status, 400)
+  assert.equal(by("messages").length, 0)
+})
+
+test("等待进度状态超时会取消上游，排队消息不能重置总期限", { timeout: 2000 }, async () => {
+  let cancelled = false
+  let timer
+  const res = progress(new ReadableStream({
+    start(controller) {
+      timer = setInterval(() => controller.enqueue(Buffer.from('{"queued":true}\n')), 5)
+    },
+    cancel() { cancelled = true; clearInterval(timer) },
+  }))
+  try {
+    await assert.rejects(_internal.readInferenceProgress(res, 40), { code: "upstream_timeout" })
+    assert.ok(cancelled)
+  } finally {
+    clearInterval(timer)
+  }
+})
+
+test("长回复空闲时仅发送 SSE 注释，超时后释放一次且不返回伪造内容", { timeout: 2000 }, async () => {
+  let cancelled = 0
+  let released = 0
+  const body = new ReadableStream({ cancel() { cancelled++ } })
+  const reader = _internal.translateStream(body, "free", null, () => released++, { heartbeatMs: 10, idleMs: 100 }).getReader()
+  const alive = setTimeout(() => {}, 1500)
+  try {
+    const parts = []
+    await assert.rejects(async () => {
+      for (;;) {
+        const { value, done } = await reader.read()
+        if (done) break
+        parts.push(new TextDecoder().decode(value))
+      }
+    }, { code: "upstream_timeout" })
+    await sleep(0)
+    assert.ok(parts.includes(": keep-alive\n\n"))
+    assert.doesNotMatch(parts.join(""), /reasoning_content|\[DONE\]/)
+    assert.equal(cancelled, 1)
+    assert.equal(released, 1)
+  } finally {
+    clearTimeout(alive)
+    await reader.cancel().catch(() => {})
+  }
+})
+
+test("无关的浏览器回调不会提前结束登录", { timeout: 4000 }, async (t) => {
+  const localFetch = globalThis.fetch
+  const { plugin } = await fixture(t, ({ path }) =>
+    path === "token" ? json({ access_token: "test-only" }) : json({ user: { id: "local-user" } }))
+  const flow = await plugin.auth.methods[2].authorize()
+  const params = new URL(flow.url).searchParams
+  const url = new URL(params.get("redirect_uri"))
+  assert.equal(url.hostname, "127.0.0.1")
+  url.searchParams.set("code", "test-code")
+  url.searchParams.set("state", "not-the-current-login")
+  const wrong = await localFetch(url, { headers: { connection: "close" } })
+  assert.equal(wrong.status, 400)
+  url.searchParams.set("state", params.get("state"))
+  const right = await localFetch(url, { headers: { connection: "close" } })
+  assert.equal(right.status, 200)
+  assert.equal((await flow.callback()).accountId, "local-user")
 })
