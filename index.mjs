@@ -1191,10 +1191,6 @@ async function sendTurn(account, body, conversation, version, signal) {
         ...conversation,
         "x-freecode-account-turn": turn,
         "x-freecode-inference-progress": "1",
-        "x-freecode-resumable": "1",
-        "x-freecode-resume-id": crypto.randomUUID(),
-        "x-freecode-resume-protocol": "2",
-        "x-freecode-resume-created-at": String(Date.now()),
       },
     })
     res = await readInferenceProgress(upstream)

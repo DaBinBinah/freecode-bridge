@@ -350,6 +350,23 @@ test("进度记录和正文可以跨包，中文、缓存和尾帧补报的用�
   assert.equal(by("turn").length, 1)
 })
 
+test("普通推理请求保留进度通知，不声明没有配套载荷的断点续传", async (t) => {
+  const { chat, by } = await fixture(t, message)
+  for (const stream of [false, true]) {
+    const res = await chat({ body: request("free", stream) })
+    assert.equal(res.status, 200)
+    assert.match(await res.text(), /你好/)
+  }
+  assert.equal(by("messages").length, 2)
+  for (const { headers, body } of by("messages")) {
+    assert.equal(JSON.parse(body).freecode_attempt, undefined)
+    assert.equal(headers["x-freecode-inference-progress"], "1")
+    for (const key of ["resumable", "resume-id", "resume-protocol", "resume-created-at"]) {
+      assert.equal(headers["x-freecode-" + key], undefined, key)
+    }
+  }
+})
+
 test("外层 200 不会掩盖内部 403，过载 529 使用内部重试时间", async (t) => {
   const { chat, by } = await fixture(t, () => {
     if (by("messages").length === 1)
