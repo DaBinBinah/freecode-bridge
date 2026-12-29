@@ -1,16 +1,17 @@
 import assert from "node:assert/strict"
 import http from "node:http"
 import test from "node:test"
-import { ids, keys, readTool, serve, user } from "./helpers.mjs"
+import { keys, readTool, serve, user } from "./helpers.mjs"
 
 const events = async (res) => (await res.text()).split("\n\n").filter((l) => l.startsWith("data: ")).map((l) => l.slice(6))
 
 test("流式输出：分段答案按顺序到达，用量单独一帧", async (t) => {
   const s = await serve(t)
   const pending = s.chat({ messages: [user("写长文")], tools: [readTool], stream: true, stream_options: { include_usage: true } })
-  const id = ids((await s.call("next_task")).text)
-  await s.call("submit_result", { ...id, text: "上", more: true })
-  await s.call("submit_result", { ...id, text: "下", tool_calls: [{ name: "read_file", arguments: { path: "a" } }] })
+  const { task_id } = await s.desktop.message()
+  await s.call("get_task", { task_id })
+  await s.call("submit_result", { task_id, text: "上", more: true })
+  await s.call("submit_result", { task_id, text: "下", tool_calls: [{ name: "read_file", arguments: { path: "a" } }] })
   const res = await pending
   assert.match(res.headers.get("content-type"), /event-stream/)
   const lines = await events(res)
@@ -23,11 +24,11 @@ test("流式输出：分段答案按顺序到达，用量单独一帧", async (t
   assert.ok(chunks.at(-1).usage.total_tokens > 0)
 })
 
-test("流式请求被取消后，任务不会留在队列里", async (t) => {
-  const s = await serve(t, { waitMs: 50 })
+test("流式请求被取消后，任务不会残留", async (t) => {
+  const s = await serve(t)
   const stop = new AbortController()
   const pending = s.chat({ messages: [user("hi")], stream: true }, { signal: stop.signal })
-  await s.call("next_task")
+  await s.call("get_task", { task_id: (await s.desktop.message()).task_id })
   const res = await pending
   stop.abort()
   await assert.rejects(res.text())
@@ -38,17 +39,18 @@ test("流式请求被取消后，任务不会留在队列里", async (t) => {
 test("工具清单符合桌面端的长度限制", async (t) => {
   const s = await serve(t)
   const { tools } = await s.call()
-  assert.deepEqual(tools.map((x) => x.name), ["next_task", "read_task", "submit_result"])
+  assert.deepEqual(tools.map((x) => x.name), ["get_task", "submit_result"])
   assert.ok(JSON.stringify(tools).length < 16_000)
 })
 
 test("密钥、来源和 Host 校验", async (t) => {
   const s = await serve(t)
   const base = `http://127.0.0.1:${s.port}`
-  await assert.rejects(s.call("next_task", {}, { key: "wrong" }), /HTTP 401/)
+  await assert.rejects(s.call("get_task", {}, { key: "wrong" }), /HTTP 401/)
   assert.equal((await fetch(`${base}/v1/models`)).status, 401)
   assert.equal((await fetch(`${base}/v1/models`, { headers: { authorization: `Bearer ${keys.apiKey}` } })).status, 200)
   assert.equal((await fetch(`${base}/api/ui/status`)).status, 401)
+  assert.equal((await fetch(`${base}/api/ui/connect`, { method: "POST", body: "{}" })).status, 401)
   assert.equal((await fetch(`${base}/health`, { headers: { origin: "https://evil.example" } })).status, 403)
   assert.equal((await fetch(`${base}/mcp/${keys.mcpKey}`, { method: "POST", headers: { origin: base }, body: "{}" })).status, 401)
   const status = await new Promise((resolve, reject) =>
@@ -56,15 +58,24 @@ test("密钥、来源和 Host 校验", async (t) => {
   assert.equal(status, 403)
 })
 
-test("控制台页面带的令牌能读到连接信息", async (t) => {
+test("控制台：一键连接和一键测试", async (t) => {
   const s = await serve(t)
+  s.desktop.phase = "closed"
   const base = `http://127.0.0.1:${s.port}`
   const html = await (await fetch(base)).text()
-  const token = html.match(/const TOKEN = "(\w+)"/)[1]
-  const body = await (await fetch(`${base}/api/ui/status`, { headers: { "x-ui-token": token } })).json()
-  assert.equal(body.mcpUrl, `${base}/mcp/${keys.mcpKey}`)
-  assert.match(body.startPrompt, /custom:freecode-bridge/)
-  assert.equal(body.online, 0)
+  assert.match(html, /<img src="data:image\/png/)
+  const headers = { "x-ui-token": html.match(/const TOKEN = "(\w+)"/)[1] }
+  const status = async () => (await fetch(`${base}/api/ui/status`, { headers })).json()
+  assert.equal((await status()).phase, "closed")
+  assert.equal((await fetch(`${base}/api/ui/connect`, { method: "POST", headers, body: "{}" })).status, 202)
+  while ((await status()).connecting) await new Promise((r) => setTimeout(r, 5))
+  const body = await status()
+  assert.equal(body.phase, "ready")
+  assert.equal(body.connectError, null)
+  assert.deepEqual(body.models.map((m) => m.id), ["desktop", "muse-ember-1.1"])
+  const pending = fetch(`${base}/api/ui/test`, { method: "POST", headers, body: JSON.stringify({ model: "desktop", prompt: "你好" }) })
+  await s.call("submit_result", { task_id: (await s.desktop.message()).task_id, text: "在" })
+  assert.equal((await (await pending).json()).choices[0].message.content, "在")
 })
 
 test("无效请求返回 400", async (t) => {

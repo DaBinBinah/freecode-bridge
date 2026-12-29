@@ -1,10 +1,10 @@
 // freecode-bridge：Magpie / OpenCode 供应商插件。
 //
-// 请求不会直接发往 Freecode 接口。插件在本机开一个 MCP 服务，由用户自己的 Freecode
-// 桌面端对话来领取任务并交回结果，登录、赞助卡片和额度都由官方桌面端处理。
+// 请求不会直接发往 Freecode 接口。插件在用户自己的 Freecode 桌面端里发一句话，由那个
+// 对话通过本机 MCP 取走任务并交回结果，登录、赞助卡片和额度都由官方桌面端处理。
 import { completeChat } from "./lib/chat.mjs"
 import { DEFAULT_PORT, PACKAGE, SERVICE, loadKeys } from "./lib/state.mjs"
-import { MODELS, startServer } from "./server.mjs"
+import { modelCatalog, startServer } from "./server.mjs"
 
 const PROVIDER = "freecode" // 沿用旧版 ID，已有的模型路由不用重配
 const PROVIDER_NAME = "freecode-bridge"
@@ -109,7 +109,7 @@ export const FreecodePlugin = async (input = {}, options = {}) => {
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
-      const provider = (cfg.provider[PROVIDER] ??= { npm: "@ai-sdk/openai-compatible", api: BASE_URL, models: { ...MODELS } })
+      const provider = (cfg.provider[PROVIDER] ??= { npm: "@ai-sdk/openai-compatible", api: BASE_URL, models: modelCatalog() })
       if (!provider.name || provider.name === PROVIDER) provider.name = PROVIDER_NAME
     },
 
@@ -130,7 +130,7 @@ export const FreecodePlugin = async (input = {}, options = {}) => {
 
     provider: {
       id: PROVIDER,
-      models: async (provider) => ({ ...provider?.models, ...MODELS }),
+      models: async (provider) => ({ ...provider?.models, ...modelCatalog() }),
     },
   }
 }

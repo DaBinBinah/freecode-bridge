@@ -7,15 +7,25 @@ import fs from "node:fs"
 import http from "node:http"
 import { fileURLToPath } from "node:url"
 import { Bridge, TOOLS } from "./lib/bridge.mjs"
+import path from "node:path"
 import { completeChat } from "./lib/chat.mjs"
-import { CONNECTOR, DEFAULT_PORT, PACKAGE, SERVICE, START_PROMPT, loadKeys, sameSecret } from "./lib/state.mjs"
+import { Desktop } from "./lib/desktop.mjs"
+import { CONNECTOR, DEFAULT_PORT, PACKAGE, SERVICE, dataDir, loadKeys, sameSecret } from "./lib/state.mjs"
 
 const HOST = "127.0.0.1"
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26"]
 const MAX_BODY = 32 * 1024 * 1024
 
-export const MODELS = {
-  desktop: { name: "Freecode 桌面端当前模型", limit: { context: 200_000, output: 32_768 }, tool_call: true, reasoning: false },
+const modelInfo = (name) => ({ name, limit: { context: 200_000, output: 32_768 }, tool_call: true, reasoning: false })
+
+const newDesktop = (mcpUrl) => new Desktop({ file: path.join(dataDir(), "desktop.json"), mcpUrl, connector: CONNECTOR })
+
+// desktop 表示沿用 Freecode 里当前选中的模型，其余会自动切换。
+export function modelCatalog(desktop = newDesktop("")) {
+  return {
+    desktop: modelInfo("Freecode 当前模型"),
+    ...Object.fromEntries(desktop.models().map(({ id, name }) => [id, modelInfo(name)])),
+  }
 }
 
 function json(res, status, body, headers = {}) {
@@ -74,9 +84,20 @@ async function pipe(response, res) {
   }
 }
 
-export async function startServer({ port = DEFAULT_PORT, bridge = new Bridge(), keys = loadKeys() } = {}) {
+export async function startServer({ port = DEFAULT_PORT, keys = loadKeys(), desktop, options } = {}) {
   const uiToken = crypto.randomBytes(24).toString("hex")
   let actualPort = port
+  let bridge
+  let connecting = null
+  let connectError = null
+
+  // 连接要几秒到几十秒，页面靠轮询状态了解进度。
+  function connect(relink) {
+    connectError = null
+    connecting ??= desktop.connect({ restart: true, relink, waitLogin: true })
+      .catch((err) => { connectError = { code: err.code, message: err.message } })
+      .finally(() => { connecting = null })
+  }
 
   async function route(req, res, signal) {
     const { pathname } = new URL(req.url, `http://${HOST}`)
@@ -84,11 +105,11 @@ export async function startServer({ port = DEFAULT_PORT, bridge = new Bridge(), 
     const hosts = ["127.0.0.1", "localhost", "[::1]"].map((h) => `${h}:${actualPort}`)
     if (!hosts.includes(String(req.headers.host).toLowerCase())) return json(res, 403, { error: "forbidden_host" })
     const { origin } = req.headers
-    const isUi = pathname === "/api/ui/status"
+    const isUi = pathname.startsWith("/api/ui/")
     const uiOk = isUi && sameSecret(req.headers["x-ui-token"], uiToken)
     const probe = pathname === "/health" || pathname === "/health.svg"
     const cors = origin && (isUi || probe) && (origin === "null" || /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin))
-      ? { "access-control-allow-origin": origin, "access-control-allow-headers": "x-ui-token", vary: "Origin" } : {}
+      ? { "access-control-allow-origin": origin, "access-control-allow-headers": "x-ui-token, content-type", vary: "Origin" } : {}
     if (origin && !hosts.includes(origin.replace(/^http:\/\//, "")) && !cors["access-control-allow-origin"])
       return json(res, 403, { error: "forbidden_origin" })
     if (req.method === "OPTIONS") return res.writeHead(204, cors).end()
@@ -99,7 +120,7 @@ export async function startServer({ port = DEFAULT_PORT, bridge = new Bridge(), 
       return handleMcp(bridge, req, res, signal)
     }
     if (req.method === "GET" && pathname === "/health") {
-      return json(res, 200, { ok: true, service: SERVICE, version: PACKAGE.version, online: bridge.online() }, cors)
+      return json(res, 200, { ok: true, service: SERVICE, version: PACKAGE.version }, cors)
     }
     if (req.method === "GET" && pathname === "/health.svg") {
       res.writeHead(200, { "content-type": "image/svg+xml", "cache-control": "no-store", ...cors })
@@ -109,22 +130,36 @@ export async function startServer({ port = DEFAULT_PORT, bridge = new Bridge(), 
       if (origin) return json(res, 403, { error: "forbidden_origin" })
       const html = await fs.promises.readFile(fileURLToPath(new URL("./ui/index.html", import.meta.url)), "utf8")
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" })
-      return res.end(html.replace("__UI_TOKEN__", uiToken))
+      return res.end(html.replace("__UI_TOKEN__", uiToken).replace("__ICON__", PACKAGE.magpie.icon))
     }
-    if (isUi && req.method === "GET") {
+    if (isUi) {
       if (!uiOk) return json(res, 401, { error: "unauthorized" }, cors)
-      return json(res, 200, {
-        version: PACKAGE.version, ...bridge.status(), connector: CONNECTOR, startPrompt: START_PROMPT,
-        mcpUrl: `http://${HOST}:${actualPort}/mcp/${keys.mcpKey}`,
-        baseUrl: `http://${HOST}:${actualPort}/v1`, apiKey: keys.apiKey,
-      }, cors)
+      if (req.method === "GET" && pathname === "/api/ui/status") {
+        return json(res, 200, {
+          version: PACKAGE.version, ...bridge.status(), ...(await desktop.status()),
+          connecting: !!connecting, connectError, platform: process.platform,
+          models: Object.entries(modelCatalog(desktop)).map(([id, { name }]) => ({ id, name })),
+          connector: CONNECTOR, mcpUrl: desktop.mcpUrl, baseUrl: `http://${HOST}:${actualPort}/v1`, apiKey: keys.apiKey,
+        }, cors)
+      }
+      if (req.method === "POST" && pathname === "/api/ui/connect") {
+        connect((await readJson(req)).relink === true)
+        return json(res, 202, { ok: true }, cors)
+      }
+      if (req.method === "POST" && pathname === "/api/ui/test") {
+        const { model, prompt } = await readJson(req)
+        const reply = await completeChat(bridge, { model, messages: [{ role: "user", content: String(prompt || "你好") }] }, signal)
+        for (const [key, value] of Object.entries(cors)) reply.headers.set(key, value)
+        return pipe(reply, res)
+      }
+      return json(res, 404, { error: "not_found" }, cors)
     }
 
     const bearer = String(req.headers.authorization || "").replace(/^bearer\s+/i, "")
     if (!sameSecret(bearer, keys.apiKey))
       return json(res, 401, { error: { message: "API Key 不正确，请从插件控制台复制。", type: "unauthorized", code: "unauthorized" } })
     if (req.method === "GET" && pathname === "/v1/models")
-      return json(res, 200, { object: "list", data: Object.keys(MODELS).map((id) => ({ id, object: "model", owned_by: "freecode" })) })
+      return json(res, 200, { object: "list", data: Object.keys(modelCatalog(desktop)).map((id) => ({ id, object: "model", owned_by: "freecode" })) })
     if (req.method === "POST" && pathname === "/v1/chat/completions")
       return pipe(await completeChat(bridge, await readJson(req), signal), res)
     // 新版本插件接管端口时，请旧进程让位。
@@ -159,7 +194,9 @@ export async function startServer({ port = DEFAULT_PORT, bridge = new Bridge(), 
     server.listen(port, HOST, resolve)
   })
   actualPort = server.address().port
-  return { port: actualPort, bridge, keys, stop, server }
+  desktop ??= newDesktop(`http://${HOST}:${actualPort}/mcp/${keys.mcpKey}`)
+  bridge = new Bridge({ desktop, connector: CONNECTOR, ...options })
+  return { port: actualPort, bridge, desktop, keys, stop, server }
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

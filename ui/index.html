@@ -5,105 +5,179 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>freecode-bridge</title>
 <style>
-  :root { color-scheme: light; --bg:#f5f5f7; --card:#fff; --text:#1d1d1f; --muted:#6e6e73; --line:rgba(0,0,0,.1); --accent:#0071e3; --ok:#248a3d; --warn:#b25000; }
-  :root[data-theme="dark"] { color-scheme: dark; --bg:#161618; --card:#222225; --text:#f5f5f7; --muted:#a1a1a8; --line:rgba(255,255,255,.12); --accent:#0a84ff; --ok:#30d158; --warn:#ff9f0a; }
+  :root { color-scheme: light; --bg:#f5f5f7; --card:#fff; --text:#1d1d1f; --muted:#6e6e73; --line:rgba(0,0,0,.1); --fill:rgba(118,118,128,.1); --accent:#0071e3; --ok:#34c759; --warn:#ff9500; --err:#c9251d; }
+  :root[data-theme="dark"] { color-scheme: dark; --bg:#161618; --card:#232326; --text:#f5f5f7; --muted:#a1a1a8; --line:rgba(255,255,255,.12); --fill:rgba(255,255,255,.09); --accent:#0a84ff; --ok:#30d158; --warn:#ff9f0a; --err:#ff6961; }
   * { box-sizing: border-box; }
-  body { margin:0; padding:28px 20px; background:var(--bg); color:var(--text); font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",system-ui,sans-serif; }
-  main { max-width:680px; margin:0 auto; }
-  h1 { font-size:20px; margin:0 0 2px; }
-  h2 { font-size:15px; margin:0 0 6px; }
-  p { margin:0 0 10px; color:var(--muted); }
-  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 18px; margin-top:14px; }
-  #state { font-weight:600; font-size:15px; }
-  #state.ok { color:var(--ok); } #state.warn { color:var(--warn); }
-  #detail { margin:2px 0 0; }
-  .row { display:grid; grid-template-columns:84px minmax(0,1fr) auto; gap:10px; align-items:center; margin-top:8px; }
+  [hidden] { display: none !important; }
+  body { margin:0; padding:28px 20px 40px; background:var(--bg); color:var(--text); font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Segoe UI",system-ui,sans-serif; }
+  main { max-width:640px; margin:0 auto; display:grid; gap:14px; }
+  header { display:flex; align-items:center; gap:12px; margin-bottom:4px; }
+  header img { width:40px; height:40px; border-radius:10px; }
+  h1 { font-size:17px; margin:0; line-height:1.3; }
+  header p, .note { margin:0; color:var(--muted); font-size:13px; }
+  section, details { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:18px 20px; }
+  .state { display:flex; gap:12px; align-items:flex-start; }
+  .dot { width:11px; height:11px; border-radius:50%; background:var(--warn); margin-top:7px; flex:none; }
+  .dot.ok { background:var(--ok); } .dot.busy { background:var(--accent); animation:pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity:.3; } }
+  @media (prefers-reduced-motion: reduce) { .dot.busy { animation:none; } }
+  h2 { font-size:17px; margin:0; line-height:1.5; }
+  #detail { margin:2px 0 0; color:var(--muted); }
+  #error { margin:10px 0 0; color:var(--err); }
+  button, .button { font:inherit; padding:6px 14px; border-radius:9px; border:0; background:var(--fill); color:var(--text); cursor:pointer; white-space:nowrap; text-decoration:none; display:inline-block; }
+  .primary { background:var(--accent); color:#fff; font-weight:600; }
+  #connect, #download { font-size:16px; padding:11px 0; width:100%; text-align:center; margin-top:16px; border-radius:11px; }
+  button:disabled { opacity:.5; cursor:default; }
+  button:focus-visible, a:focus-visible, summary:focus-visible, select:focus-visible, input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .test { display:flex; gap:8px; margin-top:16px; flex-wrap:wrap; }
+  select, input { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:9px; padding:6px 10px; min-width:0; }
+  input { flex:1 1 160px; }
+  pre { white-space:pre-wrap; overflow-wrap:anywhere; background:var(--bg); border-radius:9px; padding:10px 12px; margin:12px 0 0; font:inherit; max-height:260px; overflow:auto; }
+  summary { cursor:pointer; color:var(--muted); }
+  .row { display:grid; grid-template-columns:72px minmax(0,1fr) auto; gap:10px; align-items:center; margin-top:10px; font-size:13px; }
   .row > span { color:var(--muted); }
-  code, pre { font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:var(--bg); border-radius:8px; padding:7px 10px; margin:0; }
-  code { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  pre { white-space:pre-wrap; overflow-wrap:anywhere; margin-bottom:10px; }
-  button { font:inherit; font-size:13px; padding:5px 13px; border-radius:8px; border:1px solid var(--line); background:transparent; color:var(--text); cursor:pointer; white-space:nowrap; }
-  button.primary { background:var(--accent); border-color:transparent; color:#fff; }
-  button:focus-visible, summary:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-  summary { cursor:pointer; font-weight:600; }
+  code { font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:var(--bg); border-radius:8px; padding:6px 10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  details .note { margin-top:14px; }
 </style>
 </head>
 <body>
 <main>
-  <h1>freecode-bridge</h1>
-  <p>让 Freecode 桌面端替你的编程软件回答问题。<span id="version"></span></p>
-
-  <section aria-live="polite">
-    <div id="state">正在读取状态…</div>
-    <p id="detail"></p>
-  </section>
+  <header>
+    <img src="__ICON__" alt="">
+    <div>
+      <h1>freecode-bridge</h1>
+      <p>用自己的 Freecode，给编程软件回答问题</p>
+    </div>
+  </header>
 
   <section>
-    <h2>1. 在 Freecode 里添加 MCP</h2>
-    <p>打开 Freecode 桌面端的 Plugins，选 Add MCP server，类型选 HTTP。Bearer token 留空。只需添加一次。</p>
+    <div class="state">
+      <span id="dot" class="dot"></span>
+      <div aria-live="polite">
+        <h2 id="title">正在读取状态…</h2>
+        <p id="detail"></p>
+      </div>
+    </div>
+    <p id="error" role="alert" hidden></p>
+    <button id="connect" class="primary" hidden>连接 Freecode</button>
+    <a id="download" class="button primary" href="https://freecode.sh/download" target="_blank" rel="noopener" hidden>下载 Freecode</a>
+    <div id="test" hidden>
+      <form class="test">
+        <select id="model" aria-label="模型"></select>
+        <input id="prompt" aria-label="测试问题" value="用一句话介绍你自己">
+        <button id="run" class="primary">测试一下</button>
+      </form>
+      <pre id="out" aria-live="polite" hidden></pre>
+    </div>
+  </section>
+
+  <details>
+    <summary>高级设置（一般不用管）</summary>
+    <p class="note">接入 Magpie 以外的软件时，填下面三项（OpenAI 兼容）：</p>
+    <div class="row"><span>接口地址</span><code id="baseUrl"></code><button data-copy="baseUrl">复制</button></div>
+    <div class="row"><span>API Key</span><code id="apiKey"></code><button data-copy="apiKey">复制</button></div>
+    <div class="row"><span>模型</span><code id="modelIds"></code><button data-copy="modelIds">复制</button></div>
+    <p class="note">自动连接不成功时，在 Freecode 的 Plugins → Add MCP server 里手动填（类型 HTTP，Bearer token 留空）：</p>
     <div class="row"><span>Name</span><code id="connector"></code><button data-copy="connector">复制</button></div>
     <div class="row"><span>Server URL</span><code id="mcpUrl"></code><button data-copy="mcpUrl">复制</button></div>
-  </section>
-
-  <section>
-    <h2>2. 新建对话，发送启动语</h2>
-    <p>在 Freecode 里选好模型，把下面这段话发出去。对话开始等待后，上面的状态会变成“已连接”。建议用一个空文件夹，并选择 Ask for approval。</p>
-    <pre id="startPrompt"></pre>
-    <button class="primary" data-copy="startPrompt">复制启动语</button>
-  </section>
-
-  <section>
-    <h2>3. 在编程软件里选模型</h2>
-    <p>在 Magpie 里选择 <b>freecode/desktop</b>。实际使用的是 Freecode 对话里选中的模型。</p>
-    <details>
-      <summary>不经过 Magpie，直接接入其他软件</summary>
-      <div class="row"><span>接口地址</span><code id="baseUrl"></code><button data-copy="baseUrl">复制</button></div>
-      <div class="row"><span>API Key</span><code id="apiKey"></code><button data-copy="apiKey">复制</button></div>
-      <div class="row"><span>模型</span><code id="model">desktop</code><button data-copy="model">复制</button></div>
-    </details>
-  </section>
+    <p class="note"><button id="relink">重新连接</button>　<span id="version"></span></p>
+  </details>
 </main>
 <script>
   const TOKEN = "__UI_TOKEN__"
   const $ = (id) => document.getElementById(id)
-  const values = { model: "desktop" }
+  const values = {}
   const theme = new URLSearchParams(location.search).get("theme")
   if (theme === "dark" || (!theme && matchMedia("(prefers-color-scheme: dark)").matches)) document.documentElement.dataset.theme = "dark"
 
-  function show(state, title, detail) {
-    $("state").className = state
-    if ($("state").textContent !== title) $("state").textContent = title
-    if ($("detail").textContent !== detail) $("detail").textContent = detail
+  const PHASES = {
+    missing: ["还没有安装 Freecode", "装好并登录后，回到这里点一下就能用。"],
+    closed: ["点一下就能用", "会自动打开 Freecode 并完成设置，大约十几秒。"],
+    restart: ["点一下就能用", "Freecode 已经打开着，连接时会自动重启它。如果它正在回答，请等它答完再点。"],
+    link: ["点一下就能用", "会自动在 Freecode 里完成设置，大约十秒。"],
+    signin: ["请先登录 Freecode", "在 Freecode 窗口里登录，然后点连接。"],
+    loading: ["正在等 Freecode 打开…", ""],
+    ready: ["已连接，可以用了", "在 Magpie 里选 freecode 的模型即可。Freecode 窗口请保持打开，不要最小化。"],
   }
+
+  const text = (id, value) => { if ($(id).textContent !== value) $(id).textContent = value }
+  const api = (path, body) => fetch(`api/ui/${path}`, {
+    method: body ? "POST" : "GET", cache: "no-store",
+    headers: { "x-ui-token": TOKEN, ...(body && { "content-type": "application/json" }) }, body: body && JSON.stringify(body),
+  })
+  let failures = 0
 
   async function refresh() {
+    let s
     try {
-      const res = await fetch("api/ui/status", { headers: { "x-ui-token": TOKEN }, cache: "no-store" })
+      const res = await api("status")
       if (res.status === 401) return location.reload() // 服务重启后令牌会更换
       if (!res.ok) throw new Error()
-      const s = await res.json()
-      $("version").textContent = `版本 ${s.version}`
-      for (const key of ["connector", "mcpUrl", "startPrompt", "baseUrl", "apiKey"]) {
-        values[key] = s[key]
-        const text = key === "apiKey" ? `${s[key].slice(0, 8)}…${s[key].slice(-4)}` : key === "mcpUrl" ? s[key].replace(/(\/mcp\/.{4}).+(.{4})$/, "$1…$2") : s[key]
-        if ($(key).textContent !== text) $(key).textContent = text
-      }
-      const done = `本次启动后已完成 ${s.done} 个任务${s.failed ? `，失败 ${s.failed} 个` : ""}。`
-      if (s.active) show("ok", "正在处理任务", `${s.queued ? `还有 ${s.queued} 个在排队。` : ""}${done}`)
-      else if (s.online) show("ok", "已连接，等待任务", done)
-      else show("warn", s.queued ? "有任务在等，但没有 Freecode 对话在线" : "还没有 Freecode 对话在线", "按下面的步骤连接。如果之前连过，在那个对话里发送“继续”。")
+      s = await res.json()
+      failures = 0
     } catch {
-      show("warn", "连不上本机服务", "请确认插件已启用，或重启 Magpie。")
+      if (++failures < 3) return
+      $("dot").className = "dot"
+      text("title", "连不上插件")
+      text("detail", "请确认插件已启用，或重启 Magpie。")
+      return
     }
+    const ready = s.phase === "ready" && !s.connecting
+    const [title, detail] = PHASES[s.phase]
+    $("dot").className = `dot ${s.connecting || s.active ? "busy" : ready ? "ok" : ""}`
+    text("title", s.connecting ? s.step || "正在连接…" : ready && s.active ? (s.waiting ? `Freecode 限流了，${s.waiting} 秒后自动继续` : "正在回答…") : title)
+    text("detail", s.connecting ? "请先不要操作 Freecode 窗口。" : ready && s.waiting && s.active ? "免费额度有频率限制，插件会等一会儿再试，不用操作。" : detail)
+    const error = s.connecting ? "" : s.connectError?.message || (ready && s.lastError ? `上一个任务失败：${s.lastError}` : "")
+    text("error", error)
+    $("error").hidden = !error
+    $("connect").hidden = ready || s.phase === "missing"
+    $("connect").disabled = s.connecting || s.phase === "loading"
+    text("connect", s.connecting ? "连接中…" : s.phase === "restart" ? "重启并连接 Freecode" : "连接 Freecode")
+    $("relink").disabled = s.connecting || s.active > 0
+    $("download").hidden = s.phase !== "missing"
+    $("test").hidden = !ready
+
+    if ($("model").options.length !== s.models.length) $("model").replaceChildren(...s.models.map((m) => new Option(m.name, m.id)))
+    Object.assign(values, { connector: s.connector, mcpUrl: s.mcpUrl, baseUrl: s.baseUrl, apiKey: s.apiKey, modelIds: s.models.map((m) => m.id).join(", ") })
+    for (const key in values) text(key, key === "apiKey" ? values[key].replace(/^(.{8}).+(.{4})$/, "$1…$2") : key === "mcpUrl" ? values[key].replace(/(\/mcp\/.{4}).+(.{4})$/, "$1…$2") : values[key])
+    text("version", `版本 ${s.version}`)
   }
 
-  async function copy(text) {
+  async function connect(relink) {
+    $("connect").disabled = $("relink").disabled = true
+    await api("connect", { relink }).catch(() => {})
+    refresh()
+  }
+  $("connect").addEventListener("click", () => connect(false))
+  $("relink").addEventListener("click", () => connect(true))
+
+  document.querySelector("form").addEventListener("submit", async (event) => {
+    event.preventDefault()
+    const out = $("out")
+    const started = Date.now()
+    $("run").disabled = true
+    out.hidden = false
+    const tick = () => { out.textContent = `等待回答… ${Math.round((Date.now() - started) / 1000)} 秒` }
+    tick()
+    const timer = setInterval(tick, 1000)
     try {
-      await navigator.clipboard.writeText(text)
+      const body = await (await api("test", { model: $("model").value, prompt: $("prompt").value })).json()
+      out.textContent = body.error ? body.error.message : `${body.choices[0].message.content}\n\n✓ 测试成功，用时 ${Math.round((Date.now() - started) / 1000)} 秒`
+    } catch {
+      out.textContent = "没有收到回答，请重试。"
+    }
+    clearInterval(timer)
+    $("run").disabled = false
+    refresh()
+  })
+
+  async function copy(value) {
+    try {
+      await navigator.clipboard.writeText(value)
       return true
     } catch {
       // 嵌在 Magpie 页面里时剪贴板接口可能不可用。
-      const area = Object.assign(document.createElement("textarea"), { value: text })
+      const area = Object.assign(document.createElement("textarea"), { value })
       document.body.append(area)
       area.select()
       const ok = document.execCommand("copy")
@@ -111,18 +185,15 @@
       return ok
     }
   }
-
   for (const button of document.querySelectorAll("[data-copy]")) {
-    const label = button.textContent
     button.addEventListener("click", async () => {
-      const text = values[button.dataset.copy]
-      button.textContent = text && (await copy(text)) ? "已复制" : "复制失败"
-      setTimeout(() => { button.textContent = label }, 1500)
+      button.textContent = (await copy(values[button.dataset.copy] ?? "")) ? "已复制" : "复制失败"
+      setTimeout(() => { button.textContent = "复制" }, 1500)
     })
   }
 
   refresh()
-  setInterval(refresh, 2000)
+  setInterval(refresh, 1500)
 </script>
 </body>
 </html>

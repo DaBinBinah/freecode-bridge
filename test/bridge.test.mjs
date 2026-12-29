@@ -1,56 +1,115 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { splitParts } from "../lib/bridge.mjs"
-import { ids, readTool, serve, user } from "./helpers.mjs"
+import { readTool, serve, user } from "./helpers.mjs"
 
-test("领取任务、交回答案，并在同一次调用里拿到下一个任务", async (t) => {
-  const s = await serve(t, { waitMs: 1000 })
-  const first = s.chat({ messages: [{ role: "system", content: "Be brief" }, user("问题一")] })
-  const got = await s.call("next_task")
-  assert.match(got.text, /Be brief[\s\S]*问题一[\s\S]*Answer now/)
-  const submitting = s.call("submit_result", { ...ids(got.text), text: "答案一" })
-  const body = await (await first).json()
-  assert.equal(body.choices[0].message.content, "答案一")
-  assert.equal(body.choices[0].finish_reason, "stop")
-  const second = s.chat({ messages: [user("问题二")] })
-  const next = await submitting
-  assert.match(next.text, /^DELIVERED[\s\S]*问题二/)
-  await s.call("submit_result", { ...ids(next.text), text: "答案二" })
-  assert.equal((await (await second).json()).choices[0].message.content, "答案二")
+const answer = async (res) => (await (await res).json()).choices[0]
+
+test("任务直接写在消息里，交回答案后结束这一轮", async (t) => {
+  const s = await serve(t)
+  const pending = s.chat({ messages: [{ role: "system", content: "Be brief" }, user("问题一")] })
+  const { task_id, text, fresh, model } = await s.desktop.message()
+  assert.equal(fresh, true)
+  assert.equal(model, null)
+  assert.match(text, /^编程任务 [0-9a-f]{8}：[\s\S]*custom:freecode-bridge[\s\S]*submit_result[\s\S]*Be brief[\s\S]*问题一/)
+  assert.doesNotMatch(text, /get_task/)
+  assert.match((await s.call("get_task", { task_id })).text, /Be brief[\s\S]*问题一[\s\S]*answer with submit_result/)
+  assert.match((await s.call("submit_result", { task_id, text: "答案一" })).text, /End your turn/)
+  const { message, finish_reason } = await answer(pending)
+  assert.equal(message.content, "答案一")
+  assert.equal(finish_reason, "stop")
 })
 
-test("工具调用往返：第二轮只发送新增内容", async (t) => {
-  const s = await serve(t)
+test("工具结果很快回来时直接接力，不再发消息，只给新增内容", async (t) => {
+  const s = await serve(t, { followMs: 2000 })
   const messages = [{ role: "system", content: "SYSTEM-MARK" }, user("读一下 a.txt")]
   const first = s.chat({ messages, tools: [readTool] })
-  const got = await s.call("next_task")
-  assert.match(got.text, /CLIENT TOOLS[\s\S]*read_file/)
-  await s.call("submit_result", { ...ids(got.text), tool_calls: [{ name: "read_file", arguments: { path: 'C:\\a "b".txt' } }] })
-  const { message, finish_reason } = (await (await first).json()).choices[0]
+  const { task_id } = await s.desktop.message()
+  assert.match((await s.call("get_task", { task_id })).text, /CLIENT TOOLS[\s\S]*read_file/)
+  const handover = s.call("submit_result", { task_id, tool_calls: [{ name: "read_file", arguments: { path: 'C:\\a "b".txt' } }] })
+  const { message, finish_reason } = await answer(first)
   assert.equal(finish_reason, "tool_calls")
   assert.equal(message.content, null)
   assert.deepEqual(JSON.parse(message.tool_calls[0].function.arguments), { path: 'C:\\a "b".txt' })
-
   const second = s.chat({ tools: [readTool], messages: [...messages, message, { role: "tool", tool_call_id: message.tool_calls[0].id, content: "文件内容" }] })
-  const { worker } = ids(got.text)
-  const more = await s.call("next_task", { worker })
-  assert.match(more.text, /CONTINUATION[\s\S]*文件内容/)
-  assert.doesNotMatch(more.text, /SYSTEM-MARK/)
-  await s.call("submit_result", { ...ids(more.text), text: "读完了" })
-  assert.equal((await (await second).json()).choices[0].message.content, "读完了")
+  const { text } = await handover
+  assert.match(text, /CONTINUATION[\s\S]*文件内容/)
+  assert.doesNotMatch(text, /SYSTEM-MARK/)
+  assert.equal(s.desktop.sent.length, 1)
+  await s.call("submit_result", { task_id: text.match(/TASK (t\w+)/)[1], text: "读完了" })
+  assert.equal((await answer(second)).message.content, "读完了")
+})
 
-  // 另一个 Freecode 对话没看过前文，必须收到完整上下文。
-  const third = s.chat({ tools: [readTool], messages: [...messages, message, { role: "tool", tool_call_id: "x", content: "文件内容" }] })
-  const fresh = await s.call("next_task")
-  assert.match(fresh.text, /NEW CONVERSATION[\s\S]*SYSTEM-MARK[\s\S]*called read_file/)
-  await s.call("submit_result", { ...ids(fresh.text), text: "ok" })
-  await third
+test("工具结果回来得慢时，在原来的对话里再发一条", async (t) => {
+  const s = await serve(t)
+  const messages = [user("读一下 a.txt")]
+  const first = s.chat({ messages, tools: [readTool] })
+  const one = await s.desktop.message()
+  assert.match((await s.call("submit_result", { task_id: one.task_id, tool_calls: [{ name: "read_file", arguments: { path: "a" } }] })).text, /End your turn/)
+  const { message } = await answer(first)
+  const second = s.chat({ tools: [readTool], messages: [...messages, message, { role: "tool", tool_call_id: "x", content: "文件内容" }] })
+  const two = await s.desktop.message(2)
+  assert.equal(two.tag, one.tag)
+  assert.match(two.text, /^任务 t[0-9a-f]{10}：[\s\S]*文件内容/)
+  assert.match((await s.call("get_task", { task_id: two.task_id })).text, /CONTINUATION/)
+  await s.call("submit_result", { task_id: two.task_id, text: "好" })
+  assert.equal((await answer(second)).message.content, "好")
+})
+
+test("对话被用户删掉后换新对话，并给出完整上下文", async (t) => {
+  const s = await serve(t)
+  const messages = [{ role: "system", content: "SYSTEM-MARK" }, user("一")]
+  const first = s.chat({ messages, tools: [readTool] })
+  const one = await s.desktop.message()
+  await s.call("submit_result", { task_id: one.task_id, text: "1" })
+  const { message } = await answer(first)
+  s.desktop.gone.add(one.tag)
+  const second = s.chat({ messages: [...messages, message, user("二")], tools: [readTool] })
+  const two = await s.desktop.message(2)
+  assert.equal(two.fresh, true)
+  assert.notEqual(two.tag, one.tag)
+  assert.match((await s.call("get_task", { task_id: two.task_id })).text, /NEW CONVERSATION[\s\S]*SYSTEM-MARK[\s\S]*一[\s\S]*二/)
+  await s.call("submit_result", { task_id: two.task_id, text: "2" })
+  assert.equal((await answer(second)).message.content, "2")
+})
+
+test("不同的编程对话分开处理，零碎请求共用一个对话", async (t) => {
+  const s = await serve(t)
+  const finish = async (n, body) => {
+    const pending = s.chat(body)
+    const sent = await s.desktop.message(n)
+    await s.call("submit_result", { task_id: sent.task_id, text: "ok" })
+    await pending
+    return sent.tag
+  }
+  const a = await finish(1, { messages: [user("标题一")] })
+  const b = await finish(2, { messages: [user("标题二")] })
+  const c = await finish(3, { messages: [user("项目一")], tools: [readTool] })
+  const d = await finish(4, { messages: [user("项目二")], tools: [readTool] })
+  assert.equal(a, b)
+  assert.equal(new Set([a, c, d]).size, 3)
+})
+
+test("同时来两个请求时各用各的对话，指定模型会传给桌面端", async (t) => {
+  const s = await serve(t)
+  const one = s.chat({ messages: [user("甲")], model: "freecode/muse-ember-1.1" })
+  const two = s.chat({ messages: [user("乙")] })
+  await s.desktop.message(2)
+  const [x, y] = s.desktop.sent
+  assert.notEqual(x.tag, y.tag)
+  assert.deepEqual([x.model, y.model].sort(), ["muse-ember-1.1", null].sort())
+  for (const { task_id } of [y, x]) {
+    const mine = /甲/.test((await s.call("get_task", { task_id })).text) ? "甲答" : "乙答"
+    await s.call("submit_result", { task_id, text: mine })
+  }
+  assert.equal((await answer(one)).message.content, "甲答")
+  assert.equal((await answer(two)).message.content, "乙答")
 })
 
 test("工具参数有误时退回给模型改正，编程软件不受影响", async (t) => {
   const s = await serve(t)
   const pending = s.chat({ messages: [user("hi")], tools: [readTool], tool_choice: "required" })
-  const id = ids((await s.call("next_task")).text)
+  const { task_id } = await s.desktop.message()
   for (const [args, reason] of [
     [{ tool_calls: [{ name: "nope", arguments: {} }] }, /Unknown client tool/],
     [{ tool_calls: [{ name: "read_file", arguments: {} }] }, /missing required arguments: path/],
@@ -58,90 +117,111 @@ test("工具参数有误时退回给模型改正，编程软件不受影响", as
     [{ text: "不调用工具" }, /requires a tool call/],
     [{}, /requires a tool call/],
   ]) {
-    const reply = await s.call("submit_result", { ...id, ...args })
+    const reply = await s.call("submit_result", { task_id, ...args })
     assert.equal(reply.isError, true)
     assert.match(reply.text, reason)
   }
-  await s.call("submit_result", { ...id, tool_calls: [{ name: "read_file", arguments: '{"path":"a"}' }] })
-  assert.equal((await (await pending).json()).choices[0].message.tool_calls.length, 1)
+  await s.call("submit_result", { task_id, tool_calls: [{ name: "read_file", arguments: '{"path":"a"}' }] })
+  assert.equal((await answer(pending)).message.tool_calls.length, 1)
 })
 
 test("长任务分段后不会被桌面端截断，内容完整", async (t) => {
   const s = await serve(t)
   const long = Array.from({ length: 4000 }, (_, i) => `第${i}行 "引号" \\ 反斜杠\t😀`).join("\n")
   const pending = s.chat({ messages: [user(long)] })
-  let reply = (await s.call("next_task")).text
-  const id = ids(reply)
+  const { task_id, text } = await s.desktop.message()
+  assert.ok(text.length <= 16_000)
+  let reply = (await s.call("get_task", { task_id })).text
   const total = Number(reply.match(/PART 1\/(\d+)/)[1])
-  assert.ok(total > 5)
+  assert.ok(total > 5 && text.includes(`"part":${total}}`))
   const parts = []
   for (let part = 1; part <= total; part++) {
-    if (part > 1) reply = (await s.call("read_task", { ...id, part })).text
+    if (part > 1) reply = (await s.call("get_task", { task_id, part })).text
     parts.push(reply.slice(reply.indexOf("\n---\n") + 5, reply.lastIndexOf("\n---\n")))
   }
   assert.ok(parts.join("").includes(long))
-  assert.equal((await s.call("read_task", { ...id, part: total + 1 })).isError, true)
-  await s.call("submit_result", { ...id, text: "ok" })
+  assert.ok(text.endsWith(parts[0])) // 消息里就是第 1 段
+  assert.equal((await s.call("get_task", { task_id, part: total + 1 })).isError, true)
+  await s.call("submit_result", { task_id, text: "ok" })
   await pending
   assert.equal(splitParts("").length, 1)
 })
 
-test("没有对话在线时尽快返回 503，并要求不要重试", async (t) => {
+test("Freecode 没连上时立即返回原因，并要求不要重试", async (t) => {
   const s = await serve(t)
+  s.desktop.phase = "restart"
   for (const stream of [false, true]) {
     const res = await s.chat({ messages: [user("hi")], stream })
     assert.equal(res.status, 503)
     assert.equal(res.headers.get("x-should-retry"), "false")
-    assert.equal((await res.json()).error.code, "no_worker")
+    assert.equal((await res.json()).error.code, "needs_restart")
   }
 })
 
-test("空闲过久会停下，恢复后能继续接任务", async (t) => {
-  const s = await serve(t, { waitMs: 30, idleMs: 50 })
-  let reply = (await s.call("next_task")).text
-  const { worker } = ids(reply)
-  for (let i = 0; i < 20 && reply.startsWith("NO_TASK"); i++) reply = (await s.call("next_task", { worker })).text
-  assert.match(reply, /^STOP/)
-  assert.match((await s.call("next_task", { worker })).text, /^NO_TASK/)
+test("对话停下却没交结果：提醒一次，仍然没有就带上界面原因报错", async (t) => {
+  const s = await serve(t)
+  s.desktop.reason = "You've used your daily allowance."
+  const pending = s.chat({ messages: [user("hi")] })
+  const { tag, task_id } = await s.desktop.message()
+  s.desktop.busy.delete(tag)
+  const nudge = await s.desktop.message(2)
+  assert.equal(nudge.task_id, task_id)
+  assert.match(nudge.text, /还没有交回/)
+  s.desktop.busy.delete(tag)
+  const res = await pending
+  assert.equal(res.status, 502)
+  assert.match((await res.json()).error.message, /daily allowance/)
+  assert.equal(s.desktop.sent.length, 2)
+  assert.equal(s.desktop.phase, "link") // 从没调用过工具，下次会重新检查 MCP
 })
 
-test("取消请求后，迟到的答案被丢弃，对话接着做下一个", async (t) => {
-  const s = await serve(t, { waitMs: 1000 })
+test("遇到频率限制：等够时间再点 Retry，最多两次，不发新消息", async (t) => {
+  const s = await serve(t, { limitWaits: [100, 100] })
+  s.desktop.reason = "You are sending requests faster than Free Code allows. Try again in a moment."
+  const pending = s.chat({ messages: [user("hi")] })
+  const { tag } = await s.desktop.message()
+  for (let n = 1; n <= 2; n++) {
+    const started = Date.now()
+    s.desktop.busy.delete(tag)
+    while (s.desktop.retries.length < n) await new Promise((r) => setTimeout(r, 5))
+    assert.ok(Date.now() - started >= 100)
+  }
+  s.desktop.busy.delete(tag)
+  const res = await pending
+  assert.equal(res.status, 429)
+  assert.equal(res.headers.get("x-should-retry"), "false")
+  assert.equal(s.desktop.sent.length, 1)
+})
+
+test("限流冷却期内的新请求先等待，恢复后正常完成", async (t) => {
+  const s = await serve(t)
+  s.bridge.coolUntil = Date.now() + 150
+  const started = Date.now()
+  const pending = s.chat({ messages: [user("hi")] })
+  const { task_id } = await s.desktop.message()
+  assert.ok(Date.now() - started >= 140)
+  await s.call("submit_result", { task_id, text: "好" })
+  assert.equal((await answer(pending)).message.content, "好")
+})
+
+test("取消请求后，迟到的答案被丢弃，下一个请求正常", async (t) => {
+  const s = await serve(t)
   const stop = new AbortController()
   const cancelled = s.chat({ messages: [user("取消我")] }, { signal: stop.signal })
-  const id = ids((await s.call("next_task")).text)
+  const { task_id } = await s.desktop.message()
   stop.abort()
   await assert.rejects(cancelled)
+  while (s.bridge.status().active) await new Promise((r) => setTimeout(r, 5))
+  assert.match((await s.call("get_task", { task_id })).text, /cancelled/)
+  assert.match((await s.call("submit_result", { task_id, text: "迟到" })).text, /discarded/)
   const next = s.chat({ messages: [user("下一个")] })
-  const reply = await s.call("submit_result", { ...id, text: "迟到" })
-  assert.match(reply.text, /discarded[\s\S]*下一个/)
-  await s.call("submit_result", { ...ids(reply.text), text: "好" })
-  assert.equal((await (await next).json()).choices[0].message.content, "好")
+  await s.call("submit_result", { task_id: (await s.desktop.message(2)).task_id, text: "好" })
+  assert.equal((await answer(next)).message.content, "好")
 })
 
-test("领取时连接断开不会丢任务；重复领取会重发手上的任务", async (t) => {
-  const s = await serve(t, { waitMs: 5000, graceMs: 3000 })
-  const stop = new AbortController()
-  const dropped = s.call("next_task", {}, { signal: stop.signal })
-  dropped.catch(() => {})
-  while (!s.bridge.status().waiting) await new Promise((r) => setTimeout(r, 5))
-  stop.abort()
-  while (s.bridge.status().waiting) await new Promise((r) => setTimeout(r, 5))
-  assert.equal(s.bridge.status().online, 0)
-  const pending = s.chat({ messages: [user("别丢了我")] })
-  const got = await s.call("next_task")
-  assert.match(got.text, /别丢了我/)
-  const again = await s.call("next_task", { worker: ids(got.text).worker })
-  assert.equal(ids(again.text).task_id, ids(got.text).task_id)
-  await s.bridge.call("submit_result", { ...ids(got.text), text: "没丢" }, AbortSignal.abort())
-  assert.equal((await (await pending).json()).choices[0].message.content, "没丢")
-})
-
-test("对话中途停止时返回 504", async (t) => {
-  const s = await serve(t, { stallMs: 200 })
-  const pending = s.chat({ messages: [user("hi")] })
-  await s.call("next_task")
-  const res = await pending
-  assert.equal(res.status, 504)
-  assert.equal((await res.json()).error.code, "worker_stalled")
+test("长时间没有动静时报错，不会一直挂着", async (t) => {
+  const s = await serve(t, { stallMs: 80 })
+  const res = await s.chat({ messages: [user("hi")] })
+  assert.equal(res.status, 502)
+  assert.equal((await res.json()).error.code, "stalled")
 })
