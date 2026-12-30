@@ -58,5 +58,24 @@ test("供应商配置沿用 freecode，列出桌面端的模型，未登录时�
   assert.equal(cfg.provider.freecode.name, "freecode-bridge")
   assert.deepEqual(Object.keys(await plugin.provider.models(cfg.provider.freecode)), ["desktop", "deepseek-4.1-flash", "muse-ember-1.1"])
   assert.deepEqual(await plugin.auth.loader(async () => null), {})
-  assert.equal((await plugin.auth.methods[0].authorize()).type, "success")
+})
+
+test("在 Magpie 里点登录就自动连接，不用填任何东西，失败时说明原因", async () => {
+  await _stop()
+  const desktop = new FakeDesktop()
+  desktop.phase = "closed"
+  const other = await startServer({ port, keys: loadKeys(), desktop })
+  const plugin = await FreecodePlugin({}, { port })
+  const [method] = plugin.auth.methods
+  assert.equal(method.type, "oauth")
+  assert.equal(method.prompts, undefined)
+  const start = await method.authorize()
+  assert.equal(start.url, "")
+  assert.equal(start.method, "auto")
+  const saved = await start.callback(undefined, {})
+  assert.deepEqual([saved.type, saved.key, desktop.phase], ["success", "local", "ready"])
+  desktop.connect = async () => { throw new Error("没有找到 Freecode 桌面端") }
+  assert.deepEqual(await (await method.authorize()).callback(), { type: "failed", error: "没有找到 Freecode 桌面端" })
+  assert.equal((await fetch(`http://127.0.0.1:${port}/api/connect`, { method: "POST" })).status, 401)
+  await other.stop()
 })

@@ -106,6 +106,26 @@ export const FreecodePlugin = async (input = {}, options = {}) => {
     return completeChat(active.bridge, body, signal)
   }
 
+  // 登录不用填任何东西：打开 Freecode、加好 MCP 就算登录成功。
+  // 服务可能在另一个插件进程里，所以统一走本机接口。
+  async function signIn(signal) {
+    try {
+      const active = await service(port)
+      const ask = async (method) => (await fetch(`http://127.0.0.1:${active.port}/api/connect`, {
+        method, signal, headers: { authorization: `Bearer ${active.keys.apiKey}` },
+      })).json()
+      let state = await ask("POST")
+      while (state.connecting) {
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        state = await ask("GET")
+      }
+      if (state.error) return { type: "failed", error: state.error }
+      return { type: "success", key: "local", metadata: { email: "Freecode Desktop" } }
+    } catch (err) {
+      return { type: "failed", error: err.message }
+    }
+  }
+
   return {
     config: async (cfg) => {
       cfg.provider ??= {}
@@ -115,12 +135,17 @@ export const FreecodePlugin = async (input = {}, options = {}) => {
 
     auth: {
       provider: PROVIDER,
+      single: true, // 本机只有一个桌面端，重复登录不会多出账号
       methods: [{
-        type: "api",
-        label: "通过本机 Freecode 桌面端使用（MCP）",
-        prompts: [{ type: "text", key: "key", message: "输入 local 即可，登录在 Freecode 桌面端里完成", placeholder: "local" }],
-        authorize: async () => ({ type: "success", key: "local" }),
-        callback: async () => ({ type: "success", key: "local" }),
+        type: "oauth",
+        label: "连接本机 Freecode",
+        labels: { zh: "连接本机 Freecode", en: "Connect the Freecode app on this computer" },
+        authorize: async () => ({
+          url: "",
+          method: "auto",
+          instructions: "正在自动打开并连接 Freecode，不用填任何东西。如果 Freecode 窗口提示登录，在那里登录一下，剩下的会自动完成。",
+          callback: (_code, options) => signIn(options?.signal),
+        }),
       }],
       async loader(getAuth) {
         if (!(await getAuth())) return {}

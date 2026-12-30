@@ -160,6 +160,11 @@ export async function startServer({ port = DEFAULT_PORT, keys = loadKeys(), desk
       return json(res, 401, { error: { message: "API Key 不正确，请从插件控制台复制。", type: "unauthorized", code: "unauthorized" } })
     if (req.method === "GET" && pathname === "/v1/models")
       return json(res, 200, { object: "list", data: Object.keys(modelCatalog(desktop)).map((id) => ({ id, object: "model", owned_by: "freecode" })) })
+    // Magpie 里点“登录”就是连接桌面端，和页面上的按钮走同一个流程。
+    if (pathname === "/api/connect") {
+      if (req.method === "POST") connect(false)
+      return json(res, 200, { connecting: !!connecting, error: connectError?.message ?? null })
+    }
     if (req.method === "POST" && pathname === "/v1/chat/completions")
       return pipe(await completeChat(bridge, await readJson(req), signal), res)
     // 新版本插件接管端口时，请旧进程让位。
