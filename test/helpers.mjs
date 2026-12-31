@@ -45,6 +45,10 @@ export class FakeDesktop {
   async running(tag) { return this.busy.has(tag) }
   async tail() { return this.reason }
   async retry(tag) { this.retries.push(tag); this.busy.add(tag); return true }
+  async quota() {
+    if (this.phase !== "ready") throw new BridgeError(503, "desktop_offline", "连接 Freecode 后才能读取额度")
+    return { items: [{ name: "Muse Ember 1.1", left: 62, resetsAt: null }], at: 1 }
+  }
   unlink() { this.phase = "link" }
   // 等第 n 条消息发出来
   async message(n = 1) {

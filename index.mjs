@@ -179,13 +179,14 @@ export const FreecodePlugin = async (input = {}, options = {}) => {
   }
 }
 
-export default FreecodePlugin
-
-// 测试用：释放端口。
-export const _stop = async () => {
+// 测试用：释放端口。只能挂在插件函数上，不能单独导出：
+// Magpie 会把本文件导出的每个函数都当成插件执行，导出它等于一启动就关掉服务。
+FreecodePlugin.stop = async () => {
   unwatch()
   await pending?.catch(() => null)
   const current = await running?.catch(() => null)
   running = null
   await current?.stop()
 }
+
+export default FreecodePlugin

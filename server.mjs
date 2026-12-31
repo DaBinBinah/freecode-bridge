@@ -142,6 +142,9 @@ export async function startServer({ port = DEFAULT_PORT, keys = loadKeys(), desk
           connector: CONNECTOR, mcpUrl: desktop.mcpUrl, baseUrl: `http://${HOST}:${actualPort}/v1`, apiKey: keys.apiKey,
         }, cors)
       }
+      if (req.method === "GET" && pathname === "/api/ui/quota") {
+        return desktop.quota().then((quota) => json(res, 200, quota, cors), (err) => json(res, err.status || 502, { error: err.message }, cors))
+      }
       if (req.method === "POST" && pathname === "/api/ui/connect") {
         connect((await readJson(req)).relink === true)
         return json(res, 202, { ok: true }, cors)

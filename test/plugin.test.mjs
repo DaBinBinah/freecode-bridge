@@ -8,10 +8,11 @@ import { FakeDesktop, desktopCall, user } from "./helpers.mjs"
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fcb-"))
 process.env.FREECODE_BRIDGE_DIR = dir
-const { FreecodePlugin, _stop } = await import("../index.mjs")
+const entry = await import("../index.mjs")
+const { FreecodePlugin } = entry
 const { loadKeys } = await import("../lib/state.mjs")
 const { startServer } = await import("../server.mjs")
-const { modelId } = await import("../lib/desktop.mjs")
+const { modelId, quotaItems } = await import("../lib/desktop.mjs")
 
 const port = await new Promise((resolve) => {
   const probe = net.createServer().listen(0, "127.0.0.1", () => {
@@ -21,13 +22,29 @@ const port = await new Promise((resolve) => {
 })
 
 test.after(async () => {
-  await _stop()
+  await FreecodePlugin.stop()
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
 test("模型 ID 去掉日期后保持稳定", () => {
   assert.equal(modelId("DeepSeek 4.1 Flash 12-14"), "deepseek-4.1-flash")
   assert.equal(modelId("Muse Ember 1.1"), "muse-ember-1.1")
+})
+
+test("额度：按比例算剩余，区分每日、不限量和限时额度，过期的重置时间不显示", () => {
+  const now = Date.parse("2026-12-31T06:00:00Z"), later = "2026-12-31T16:00:00Z", past = "2026-12-30T16:00:00Z"
+  const models = [{ id: "free", label: "DeepSeek" }, { id: "ember", label: "Ember" }]
+  assert.deepEqual(quotaItems({ today: { usedRatio: 0.384, resetsAt: later } }, { models }, now), [{ name: "DeepSeek、Ember", left: 62, resetsAt: later }])
+  assert.deepEqual(quotaItems({ today: { usedRatio: 1.2, resetsAt: past } }, null, now), [{ name: "每日免费额度", left: 0, resetsAt: null }])
+  assert.deepEqual(quotaItems({ today: {} }, {
+    models: [models[0], { ...models[1], freeForNewChatsUntil: later }, { id: "neon", label: "Neon" }],
+    promotion: { model: "neon", label: "Neon", usedRatio: 0.5, available: true, resetsAt: later },
+  }, now), [
+    { name: "DeepSeek", left: null, resetsAt: null },
+    { name: "Ember", left: null, resetsAt: null },
+    { name: "Neon 限时额度", left: 50, resetsAt: later },
+  ])
+  assert.deepEqual(quotaItems(undefined, { models }, now), [])
 })
 
 test("密钥只生成一次，文件仅本人可读", () => {
@@ -52,7 +69,7 @@ test("插件转接：共用已在运行的服务，对方退出后自行接管",
 })
 
 test("旧进程退出后，没有任何请求也会自动接管，控制台页面能打开", async () => {
-  await _stop()
+  await FreecodePlugin.stop()
   const other = await startServer({ port, keys: loadKeys(), desktop: new FakeDesktop() })
   await FreecodePlugin({}, { port })
   const up = () => fetch(`http://127.0.0.1:${port}/`).then((r) => r.ok, () => false)
@@ -62,6 +79,13 @@ test("旧进程退出后，没有任何请求也会自动接管，控制台页�
   const deadline = Date.now() + 6000
   while (!(await up()) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100))
   assert.equal(await up(), true)
+})
+
+test("按 Magpie 的方式执行全部导出函数后，服务仍然在", async () => {
+  await FreecodePlugin.stop()
+  for (const fn of new Set(Object.values(entry).filter((v) => typeof v === "function"))) await fn({}, { port })
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  assert.equal(await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.ok, () => false), true)
 })
 
 test("供应商配置沿用 freecode，列出桌面端的模型，未登录时不加载", async () => {
@@ -74,7 +98,7 @@ test("供应商配置沿用 freecode，列出桌面端的模型，未登录时�
 })
 
 test("在 Magpie 里点登录就自动连接，不用填任何东西，失败时说明原因", async () => {
-  await _stop()
+  await FreecodePlugin.stop()
   const desktop = new FakeDesktop()
   desktop.phase = "closed"
   const other = await startServer({ port, keys: loadKeys(), desktop })

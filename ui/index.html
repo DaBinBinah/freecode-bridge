@@ -38,6 +38,17 @@
   .row > span { color:var(--muted); }
   code { font:12px/1.6 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:var(--bg); border-radius:8px; padding:6px 10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   details .note { margin-top:14px; }
+  .quota-head { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+  .quota-head h2 { font-size:15px; }
+  .quota-head button { font-size:13px; padding:4px 12px; }
+  .allowance { margin-top:14px; }
+  .allowance > div:first-child { display:flex; justify-content:space-between; gap:12px; }
+  .allowance b { font-weight:600; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .meter { height:6px; border-radius:3px; background:var(--fill); margin-top:6px; overflow:hidden; }
+  .meter i { display:block; height:100%; border-radius:3px; background:var(--ok); }
+  .meter i.low { background:var(--warn); }
+  .allowance .note { margin-top:4px; }
+  #quotaNote { margin-top:10px; }
   .about h2 { font-size:14px; }
   .about p { margin:8px 0 0; color:var(--muted); font-size:13px; line-height:1.7; }
 </style>
@@ -71,6 +82,15 @@
       </form>
       <pre id="out" aria-live="polite" hidden></pre>
     </div>
+  </section>
+
+  <section id="quota">
+    <div class="quota-head">
+      <h2>剩余额度</h2>
+      <button id="quotaRefresh" hidden>刷新</button>
+    </div>
+    <div id="quotaItems"></div>
+    <p id="quotaNote" class="note" aria-live="polite">连接 Freecode 后，这里会显示剩余额度</p>
   </section>
 
   <details>
@@ -115,6 +135,60 @@
   })
   let failures = 0
 
+  // 额度每 5 分钟更新一次，答完一个任务也会更新。
+  const quota = { data: null, tried: 0, loading: false, online: false, active: 0 }
+  const clock = (time, options) => new Date(time).toLocaleString("zh-CN", { hour: "2-digit", minute: "2-digit", ...options })
+
+  function drawQuota(note) {
+    $("quotaRefresh").hidden = !quota.online
+    $("quotaRefresh").disabled = quota.loading
+    text("quotaRefresh", quota.loading ? "读取中…" : "刷新")
+    text("quotaNote", note ?? (quota.data ? `${clock(quota.data.at)} 更新，数据来自 Freecode` : quota.loading ? "正在读取…" : "连接 Freecode 后，这里会显示剩余额度"))
+  }
+
+  async function loadQuota() {
+    if (quota.loading) return
+    quota.loading = true
+    quota.tried = Date.now()
+    drawQuota()
+    let note
+    try {
+      const res = await api("quota")
+      const body = await res.json()
+      if (!res.ok) throw new Error(typeof body.error === "string" ? body.error : "")
+      quota.data = body
+      $("quotaItems").replaceChildren(...body.items.map(({ name, left, resetsAt }) => {
+        const row = document.createElement("div")
+        row.className = "allowance"
+        row.innerHTML = `<div><span></span><b></b></div><div class="meter"><i></i></div><p class="note"></p>`
+        row.querySelector("span").textContent = name
+        row.querySelector("b").textContent = left === null ? "不限量" : `剩 ${left}%`
+        const bar = row.querySelector("i")
+        bar.style.width = `${left ?? 100}%`
+        bar.classList.toggle("low", left !== null && left <= 20)
+        const reset = row.querySelector("p")
+        reset.hidden = !resetsAt
+        if (resetsAt) reset.textContent = `${clock(resetsAt, { month: "numeric", day: "numeric" })} 重置`
+        return row
+      }))
+    } catch (err) {
+      note = err.message && !(err instanceof TypeError || err instanceof SyntaxError) ? err.message : "没有读到额度，请稍后再试"
+    }
+    quota.loading = false
+    drawQuota(note)
+  }
+  $("quotaRefresh").addEventListener("click", loadQuota)
+
+  function syncQuota(s) {
+    const online = !s.connecting && (s.phase === "ready" || s.phase === "link")
+    const finished = quota.active > 0 && !s.active
+    const changed = online !== quota.online
+    quota.online = online
+    quota.active = s.active
+    if (online && !quota.loading && (changed || finished || Date.now() - quota.tried > 300_000)) loadQuota()
+    else if (changed) drawQuota()
+  }
+
   async function refresh() {
     let s
     try {
@@ -149,6 +223,7 @@
     Object.assign(values, { connector: s.connector, mcpUrl: s.mcpUrl, baseUrl: s.baseUrl, apiKey: s.apiKey, modelIds: s.models.map((m) => m.id).join(", ") })
     for (const key in values) text(key, key === "apiKey" ? values[key].replace(/^(.{8}).+(.{4})$/, "$1…$2") : key === "mcpUrl" ? values[key].replace(/(\/mcp\/.{4}).+(.{4})$/, "$1…$2") : values[key])
     text("version", `版本 ${s.version}`)
+    syncQuota(s)
   }
 
   async function connect(relink) {

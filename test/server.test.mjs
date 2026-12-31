@@ -78,6 +78,18 @@ test("控制台：一键连接和一键测试", async (t) => {
   assert.equal((await (await pending).json()).choices[0].message.content, "在")
 })
 
+test("控制台：读取额度，没连上时说明原因，没有令牌不能读", async (t) => {
+  const s = await serve(t)
+  const url = `http://127.0.0.1:${s.port}/api/ui/quota`
+  const html = await (await fetch(`http://127.0.0.1:${s.port}`)).text()
+  const headers = { "x-ui-token": html.match(/const TOKEN = "(\w+)"/)[1] }
+  assert.equal((await fetch(url)).status, 401)
+  assert.equal((await (await fetch(url, { headers })).json()).items[0].left, 62)
+  s.desktop.phase = "closed"
+  const res = await fetch(url, { headers })
+  assert.deepEqual([res.status, await res.json()], [503, { error: "连接 Freecode 后才能读取额度" }])
+})
+
 test("无效请求返回 400", async (t) => {
   const s = await serve(t)
   assert.equal((await s.chat({ messages: "x" })).status, 400)
