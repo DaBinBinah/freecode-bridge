@@ -51,6 +51,19 @@ test("插件转接：共用已在运行的服务，对方退出后自行接管",
   assert.equal(await fetch(`http://127.0.0.1:${port}/health`).then((r) => r.ok), true)
 })
 
+test("旧进程退出后，没有任何请求也会自动接管，控制台页面能打开", async () => {
+  await _stop()
+  const other = await startServer({ port, keys: loadKeys(), desktop: new FakeDesktop() })
+  await FreecodePlugin({}, { port })
+  const up = () => fetch(`http://127.0.0.1:${port}/`).then((r) => r.ok, () => false)
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  await other.stop()
+  assert.equal(await up(), false)
+  const deadline = Date.now() + 6000
+  while (!(await up()) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 100))
+  assert.equal(await up(), true)
+})
+
 test("供应商配置沿用 freecode，列出桌面端的模型，未登录时不加载", async () => {
   const plugin = await FreecodePlugin({}, { port })
   const cfg = {}

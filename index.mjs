@@ -66,6 +66,22 @@ function service(port) {
   return (pending ??= ensure(port).finally(() => { pending = null }))
 }
 
+// Magpie 升级或重启时，新旧插件进程会短暂并存：新进程先借用旧进程的服务，旧进程随后退出。
+// 控制台页面不会经过插件的 fetch，所以要定时检查，端口空了就由本进程接管。
+const WATCH_INTERVAL = 2000
+let watcher = null
+
+function unwatch() {
+  clearInterval(watcher)
+  watcher = null
+}
+
+function watch(port) {
+  unwatch()
+  watcher = setInterval(() => service(port).catch(() => {}), WATCH_INTERVAL)
+  watcher.unref?.()
+}
+
 function readPort(magpie, options) {
   let value
   try {
@@ -82,6 +98,9 @@ function readPort(magpie, options) {
 export const FreecodePlugin = async (input = {}, options = {}) => {
   const port = readPort(input.magpie, options)
   service(port).catch((err) => console.error(`[${SERVICE}] ${err.message}`))
+  watch(port)
+  // 本进程要退出时不再抢端口。
+  if (process.versions?.bun || process.env.MAGPIE_PLUGIN_HOST) process.stdin?.once("end", unwatch)
 
   async function complete(request, init = {}) {
     const signal = init.signal ?? request?.signal
@@ -164,6 +183,8 @@ export default FreecodePlugin
 
 // 测试用：释放端口。
 export const _stop = async () => {
+  unwatch()
+  await pending?.catch(() => null)
   const current = await running?.catch(() => null)
   running = null
   await current?.stop()

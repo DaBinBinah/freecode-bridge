@@ -24,6 +24,11 @@
   let port = DEFAULT_PORT
   let service = ""
   let pageVisible = true
+  // 只有页面的安全策略拦下了探测，才说明“探测失败”不代表服务没启动。
+  let probeForbidden = false
+  document.addEventListener("securitypolicyviolation", () => {
+    probeForbidden = true
+  })
 
   setBar(20)
   try {
@@ -202,6 +207,8 @@
         location.replace(target)
       } catch {}
     }, 60)
+    // 跳转成功后本页就不在了；还能执行到这里说明没跳成，重新等待服务。
+    setTimeout(() => startConnectLoop(), 5000)
   }
 
   let running = false
@@ -242,7 +249,7 @@
         enterConsole()
         return
       }
-      if (res.allFastBlocked) {
+      if (res.allFastBlocked && probeForbidden) {
         fastBlockedStreak += 1
         if (fastBlockedStreak >= 2 && target) {
           running = false
