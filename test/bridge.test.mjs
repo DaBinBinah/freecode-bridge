@@ -260,3 +260,87 @@ test("长时间没有动静时报错，不会一直挂着", async (t) => {
   assert.equal(res.status, 502)
   assert.equal((await res.json()).error.code, "stalled")
 })
+
+const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+const picture = (data = PNG, mime = "image/png") => ({ type: "image_url", image_url: { url: `data:${mime};base64,${data}` } })
+
+test("图片作为附件一起发送，正文里不夹带说明，只发一次", async (t) => {
+  const s = await serve(t)
+  const messages = [user([{ type: "text", text: "图里是什么" }, picture()])]
+  const first = s.chat({ messages })
+  const one = await s.desktop.message()
+  assert.equal(one.text, "图里是什么")
+  assert.deepEqual(one.images, [{ mime: "image/png", data: PNG }])
+  s.desktop.reply(one.session.sessionId, "一个点")
+  const { message } = await answer(first)
+  const second = s.chat({ messages: [...messages, message, user("再说详细点")] })
+  const two = await s.desktop.message(2)
+  assert.equal(two.tag, one.tag)
+  assert.deepEqual(two.images, [])
+  s.desktop.reply(two.session.sessionId, "好")
+  await answer(second)
+})
+
+test("只有图片时也能发送；同一句话换了图片不会当成旧内容", async (t) => {
+  const s = await serve(t)
+  const first = s.chat({ messages: [user([picture()])] })
+  const one = await s.desktop.message()
+  assert.ok(one.text)
+  assert.equal(one.images.length, 1)
+  s.desktop.reply(one.session.sessionId, "好")
+  await answer(first)
+  const second = s.chat({ messages: [user([picture("AAAA")]), { role: "assistant", content: "好" }, user("继续")], tools: [readTool] })
+  const two = await s.desktop.message(2)
+  assert.notEqual(two.tag, one.tag)
+  s.desktop.reply(two.session.sessionId, "好")
+  await answer(second)
+})
+
+test("长文字分段时，图片只跟最后一段走", async (t) => {
+  const s = await serve(t, { partChars: 100 })
+  const pending = s.chat({ messages: [user([{ type: "text", text: "字".repeat(250) }, picture()])] })
+  await s.desktop.message(3)
+  assert.deepEqual(s.desktop.sent.map((m) => m.images.length), [0, 0, 1])
+  s.desktop.reply(s.desktop.sent[2].session.sessionId, "好")
+  await answer(pending)
+})
+
+test("图片太多或格式不支持时直接说明，不去动 Freecode；历史里的坏图不影响后续", async (t) => {
+  const s = await serve(t)
+  const many = await s.chat({ messages: [user(Array.from({ length: 5 }, () => picture()))] })
+  assert.equal(many.status, 400)
+  assert.match((await many.json()).error.message, /最多带 4 张/)
+  const bad = user([{ type: "text", text: "看" }, picture("AAAA", "image/heic")])
+  const heic = await s.chat({ messages: [bad] })
+  assert.equal(heic.status, 400)
+  assert.match((await heic.json()).error.message, /只支持 PNG/)
+  assert.equal(s.desktop.sent.length, 0)
+  const next = s.chat({ messages: [bad, { role: "assistant", content: "看不了" }, user("算了，说点别的")] })
+  const { text, images, session } = await s.desktop.message()
+  assert.equal(text, "算了，说点别的")
+  assert.deepEqual(images, [])
+  s.desktop.reply(session.sessionId, "好")
+  await answer(next)
+})
+
+test("限流后等待期间已经恢复时，直接用那份回答，不再重发；没恢复才点 Retry", async (t) => {
+  const s = await serve(t, { limitWaits: [150, 150] })
+  const limit = "You are sending requests faster than Free Code allows. Try again in a moment."
+  const first = s.chat({ messages: [user("一")] })
+  const one = await s.desktop.message()
+  s.desktop.reply(one.session.sessionId, "", { error: limit })
+  await new Promise((r) => setTimeout(r, 60))
+  s.desktop.reply(one.session.sessionId, "自己恢复了")
+  assert.equal((await answer(first)).message.content, "自己恢复了")
+  assert.equal(s.desktop.retries.length, 0)
+
+  const second = s.chat({ messages: [user("二")] })
+  const two = await s.desktop.message(2)
+  s.desktop.reply(two.session.sessionId, "", { error: limit })
+  for (let i = 0; i < 200 && !s.desktop.retries.length; i++) await new Promise((r) => setTimeout(r, 5))
+  assert.equal(s.desktop.retries.length, 1)
+  assert.equal(s.desktop.retryText, "二") // 桌面端靠它认出被退回输入框的原话
+  await new Promise((r) => setTimeout(r, 5))
+  s.desktop.reply(two.session.sessionId, "重发后答好了")
+  assert.equal((await answer(second)).message.content, "重发后答好了")
+})

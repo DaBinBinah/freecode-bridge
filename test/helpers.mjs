@@ -78,7 +78,7 @@ export class FakeDesktop {
   }
   async running(tag) { return this.busy.has(tag) }
   async tail() { return this.reason }
-  async retry(tag) { this.retries.push(tag); this.busy.add(tag); return true }
+  async retry(tag, session, text) { this.retries.push(tag); this.retryText = text; this.busy.add(tag); return true }
   async snapshot(sessionId) {
     const record = this.sessions.get(sessionId)
     if (!record) return null

@@ -93,6 +93,8 @@ test("供应商配置沿用 freecode，列出桌面端的模型，未登录时�
   await plugin.config(cfg)
   assert.equal(cfg.provider.freecode.name, "freecode-bridge")
   assert.deepEqual(Object.keys(await plugin.provider.models(cfg.provider.freecode)), ["desktop", "deepseek-4.1-flash", "muse-ember-1.1"])
+  // 不写明能看图，Magpie 就不会把原图交给插件
+  for (const model of Object.values(cfg.provider.freecode.models)) assert.ok(model.attachment && model.modalities.input.includes("image"))
   assert.deepEqual(await plugin.auth.loader(async () => null), {})
 })
 

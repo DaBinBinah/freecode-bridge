@@ -16,7 +16,10 @@ const HOST = "127.0.0.1"
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26"]
 const MAX_BODY = 32 * 1024 * 1024
 
-const modelInfo = (name) => ({ name, limit: { context: 200_000, output: 32_768 }, tool_call: true, reasoning: false })
+const modelInfo = (name) => ({ name, limit: { context: 200_000, output: 32_768 }, tool_call: true, reasoning: false,
+  // 不写明能看图的话，Magpie 会把图片转给别的模型描述，原图到不了这里。
+  attachment: true, modalities: { input: ["text", "image"], output: ["text"] },
+})
 
 const newDesktop = (mcpUrl) => new Desktop({ file: path.join(dataDir(), "desktop.json"), mcpUrl, connector: CONNECTOR })
 
