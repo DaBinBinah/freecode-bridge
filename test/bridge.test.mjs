@@ -11,7 +11,7 @@ test("任务直接写在消息里，交回答案后结束这一轮", async (t) =
   const { task_id, text, fresh, model } = await s.desktop.message()
   assert.equal(fresh, true)
   assert.equal(model, null)
-  assert.match(text, /^编程任务 [0-9a-f]{8}：[\s\S]*custom:freecode-bridge[\s\S]*submit_result[\s\S]*Be brief[\s\S]*问题一/)
+  assert.match(text, /^编程任务 task-[0-9a-f]{8}：[\s\S]*custom:freecode-bridge[\s\S]*submit_result[\s\S]*Be brief[\s\S]*问题一/)
   assert.doesNotMatch(text, /get_task/)
   assert.match((await s.call("get_task", { task_id })).text, /Be brief[\s\S]*问题一[\s\S]*answer with submit_result/)
   assert.match((await s.call("submit_result", { task_id, text: "答案一" })).text, /End your turn/)
