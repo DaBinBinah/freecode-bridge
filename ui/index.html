@@ -207,8 +207,8 @@
     const ready = s.phase === "ready" && !s.connecting
     const [title, detail] = PHASES[s.phase]
     $("dot").className = `dot ${s.connecting || s.active ? "busy" : ready ? "ok" : ""}`
-    text("title", s.connecting ? s.step || "正在连接…" : ready && s.active ? (s.waiting ? `Freecode 限流了，${s.waiting} 秒后自动继续` : "正在回答…") : title)
-    text("detail", s.connecting ? "请先不要操作 Freecode 窗口。" : ready && s.waiting && s.active ? "免费额度有频率限制，插件会等一会儿再试，不用操作。" : detail)
+    text("title", s.connecting ? s.step || "正在连接…" : ready && s.blocked ? `Freecode 拒绝了请求，已暂停 ${s.blocked} 秒` : ready && s.active ? (s.waiting ? `Freecode 限流了，${s.waiting} 秒后自动继续` : "正在回答…") : title)
+    text("detail", s.connecting ? "请先不要操作 Freecode 窗口。" : ready && s.blocked ? "连续收到 HTTP 403，插件已停止自动重试。请查看 Freecode 窗口提示，或联系 Freecode 确认这种调用方式是否仍被允许。" : ready && s.waiting && s.active ? "免费额度有频率限制，插件会等一会儿再试，不用操作。" : detail)
     const error = s.connecting ? "" : s.connectError?.message || (ready && s.lastError ? `上一个任务失败：${s.lastError}` : "")
     text("error", error)
     $("error").hidden = !error

@@ -204,6 +204,48 @@ test("限流冷却期内的新请求先等待，恢复后正常完成", async (t
   assert.equal((await answer(pending)).message.content, "好")
 })
 
+test("遇到 403 直接报出原因，不再催交也不换新对话重发", async (t) => {
+  const s = await serve(t)
+  s.desktop.reason = "Free Code's server returned an unexpected response (HTTP 403). Try again in a moment."
+  const pending = s.chat({ messages: [user("hi")] })
+  const { tag } = await s.desktop.message()
+  s.desktop.busy.delete(tag)
+  const res = await pending
+  assert.equal(res.status, 502)
+  assert.equal(res.headers.get("x-should-retry"), "false")
+  const body = await res.json()
+  assert.equal(body.error.code, "provider_blocked")
+  assert.match(body.error.message, /HTTP 403/)
+  assert.equal(s.desktop.sent.length, 1) // 没有催交，也没有新建对话重发
+  assert.equal(s.bridge.chats.size, 0) // 被拒的对话不再复用
+})
+
+test("连续被拒后暂停发送，冷却结束或有成功请求后恢复", async (t) => {
+  const s = await serve(t, { blockedAfter: 2, blockedCooldownMs: 150 })
+  s.desktop.reason = "Free Code's server returned an unexpected response (HTTP 403). Try again in a moment."
+  for (let n = 1; n <= 2; n++) {
+    const pending = s.chat({ messages: [user("hi")] })
+    const { tag } = await s.desktop.message(n)
+    s.desktop.busy.delete(tag)
+    assert.equal((await pending).status, 502)
+  }
+  assert.equal(s.desktop.sent.length, 2)
+  const paused = s.chat({ messages: [user("hi")] })
+  const res = await paused
+  assert.equal(res.status, 502)
+  assert.equal((await res.json()).error.code, "provider_blocked")
+  assert.equal(s.desktop.sent.length, 2) // 暂停期间不往 Freecode 发任何消息
+  assert.ok(s.bridge.status().blocked > 0)
+
+  s.desktop.reason = ""
+  await new Promise((r) => setTimeout(r, 170))
+  const next = s.chat({ messages: [user("hi")] })
+  const { task_id } = await s.desktop.message(3)
+  await s.call("submit_result", { task_id, text: "好" })
+  assert.equal((await answer(next)).message.content, "好")
+  assert.equal(s.bridge.status().blocked, 0)
+})
+
 test("取消请求后，迟到的答案被丢弃，下一个请求正常", async (t) => {
   const s = await serve(t)
   const stop = new AbortController()
