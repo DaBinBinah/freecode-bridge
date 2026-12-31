@@ -23,10 +23,10 @@ const modelInfo = (name) => ({ name, limit: { context: 200_000, output: 32_768 }
 
 const newDesktop = (mcpUrl) => new Desktop({ file: path.join(dataDir(), "desktop.json"), mcpUrl, connector: CONNECTOR })
 
-// desktop 表示沿用 Freecode 里当前选中的模型，其余会自动切换。
+// desktop 是默认选项，固定用 DeepSeek；其余按名字切换。
 export function modelCatalog(desktop = newDesktop("")) {
   return {
-    desktop: modelInfo("Freecode 当前模型"),
+    desktop: modelInfo("默认（DeepSeek）"),
     ...Object.fromEntries(desktop.models().map(({ id, name }) => [id, modelInfo(name)])),
   }
 }

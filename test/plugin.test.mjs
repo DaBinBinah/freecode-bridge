@@ -12,7 +12,7 @@ const entry = await import("../index.mjs")
 const { FreecodePlugin } = entry
 const { loadKeys } = await import("../lib/state.mjs")
 const { startServer } = await import("../server.mjs")
-const { modelId, quotaItems } = await import("../lib/desktop.mjs")
+const { defaultModel, modelId, quotaItems } = await import("../lib/desktop.mjs")
 
 const port = await new Promise((resolve) => {
   const probe = net.createServer().listen(0, "127.0.0.1", () => {
@@ -29,6 +29,12 @@ test.after(async () => {
 test("模型 ID 去掉日期后保持稳定", () => {
   assert.equal(modelId("DeepSeek 4.1 Flash 12-14"), "deepseek-4.1-flash")
   assert.equal(modelId("Muse Ember 1.1"), "muse-ember-1.1")
+})
+
+test("没指定模型时用 DeepSeek，换了版本也认得，没有时返回空", () => {
+  assert.equal(defaultModel(["Muse Ember 1.1", "DeepSeek 4.1 Flash 12-14"]), "DeepSeek 4.1 Flash 12-14")
+  assert.equal(defaultModel(["Muse Ember 1.1", "DeepSeek 5"]), "DeepSeek 5")
+  assert.equal(defaultModel(["Muse Ember 1.1"]), null)
 })
 
 test("额度：按比例算剩余，区分每日、不限量和限时额度，过期的重置时间不显示", () => {
