@@ -53,13 +53,12 @@ test("密钥只生成一次，文件仅本人可读", () => {
 })
 
 test("插件转接：共用已在运行的服务，对方退出后自行接管", async () => {
-  const desktop = new FakeDesktop()
+  const desktop = new FakeDesktop({ autoReply: "在" })
   const other = await startServer({ port, keys: loadKeys(), desktop })
   const plugin = await FreecodePlugin({}, { port })
   const { fetch: fetcher } = await plugin.auth.loader(async () => ({ type: "api", key: "local" }))
   const pending = fetcher("https://freecode-bridge.local/v1/chat/completions", { method: "POST", body: JSON.stringify({ model: "desktop", messages: [user("你好")] }) })
-  const { task_id } = await desktop.message()
-  await desktopCall(port, "submit_result", { task_id, text: "在" }, { key: loadKeys().mcpKey })
+  await desktop.message()
   assert.equal((await (await pending).json()).choices[0].message.content, "在")
   await other.stop()
   // 无效请求在接触桌面端之前就会返回，用它确认本进程已接管端口。

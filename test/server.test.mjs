@@ -59,7 +59,7 @@ test("密钥、来源和 Host 校验", async (t) => {
 })
 
 test("控制台：一键连接和一键测试", async (t) => {
-  const s = await serve(t)
+  const s = await serve(t, { desktopOptions: { autoReply: "在" } })
   s.desktop.phase = "closed"
   const base = `http://127.0.0.1:${s.port}`
   const html = await (await fetch(base)).text()
@@ -74,7 +74,7 @@ test("控制台：一键连接和一键测试", async (t) => {
   assert.equal(body.connectError, null)
   assert.deepEqual(body.models.map((m) => m.id), ["desktop", "muse-ember-1.1"])
   const pending = fetch(`${base}/api/ui/test`, { method: "POST", headers, body: JSON.stringify({ model: "desktop", prompt: "你好" }) })
-  await s.call("submit_result", { task_id: (await s.desktop.message()).task_id, text: "在" })
+  await s.desktop.message()
   assert.equal((await (await pending).json()).choices[0].message.content, "在")
 })
 
